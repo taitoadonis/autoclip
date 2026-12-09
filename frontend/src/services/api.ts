@@ -144,6 +144,18 @@ export interface ProcessingStatus {
   error_message?: string
 }
 
+export interface ClipQueryParams {
+  search?: string
+  tags?: string[] | string
+  status?: 'pending' | 'processing' | 'completed' | 'failed'
+  min_score?: number
+  max_score?: number
+  sort_by?: 'score' | 'start_time' | 'duration' | 'created_at'
+  sort_order?: 'asc' | 'desc'
+  page?: number
+  size?: number
+}
+
 // B站相关接口类型
 export interface BilibiliVideoInfo {
   title: string
@@ -278,52 +290,49 @@ export const projectApi = {
     return api.get(`/projects/${id}/logs?lines=${lines}`)
   },
 
-  // 获取项目切片
-  getClips: async (projectId: string): Promise<any[]> => {
-    try {
-      // 只从数据库获取数据，不再回退到文件系统
-      console.log('🔍 Calling clips API for project:', projectId)
-      const response = await api.get(`/clips/?project_id=${projectId}`)
-      console.log('📦 Raw API response:', response)
-      const clips = (response as any).items || response || []
-      console.log('📋 Extracted clips:', clips.length, 'clips found')
-      
-      // 转换后端数据格式为前端期望的格式
-      const convertedClips = clips.map((clip: any) => {
-        // 转换秒数为时间字符串格式
-        const formatSecondsToTime = (seconds: number) => {
-          const hours = Math.floor(seconds / 3600)
-          const minutes = Math.floor((seconds % 3600) / 60)
-          const secs = Math.floor(seconds % 60)
-          return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
-        }
-        
-        // 获取metadata中的内容
-        const metadata = clip.clip_metadata || {}
-        
-        return {
-          id: clip.id,
-          title: clip.title,
-          generated_title: clip.title,
-          start_time: formatSecondsToTime(clip.start_time),
-          end_time: formatSecondsToTime(clip.end_time),
-          duration: clip.duration || 0,
-          final_score: clip.score || 0,
-          recommend_reason: metadata.recommend_reason || '',
-          outline: metadata.outline || '',
-          // 只使用metadata中的content，避免使用description（可能是转写文本）
-          content: metadata.content || [],
-          chunk_index: metadata.chunk_index || 0
+  // 不传 page 时遍历所有页；显式传 page 时只返回该页。
+  getClips: async (projectId: string, params: ClipQueryParams = {}): Promise<Clip[]> => {
+    const clips: any[] = []
+    let page = params.page ?? 1
+    while (true) {
+      const response = await api.get<unknown, { items: any[]; pagination: { has_next: boolean } }>('/clips/', {
+        params: {
+          ...params,
+          project_id: projectId,
+          tags: Array.isArray(params.tags) ? params.tags.join(',') : params.tags,
+          page,
+          size: params.size ?? 100
         }
       })
-      
-      console.log('✅ Converted clips:', convertedClips.length, 'clips')
-      console.log('📄 First clip sample:', convertedClips[0])
-      return convertedClips
-    } catch (error) {
-      console.error('❌ Failed to get clips:', error)
-      return []
+      clips.push(...response.items)
+      if (params.page !== undefined || !response.pagination.has_next) break
+      page += 1
     }
+
+    // 转换后端数据格式为前端期望的格式
+    return clips.map((clip: any) => {
+      const formatSecondsToTime = (seconds: number) => {
+        const hours = Math.floor(seconds / 3600)
+        const minutes = Math.floor((seconds % 3600) / 60)
+        const secs = Math.floor(seconds % 60)
+        return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
+      }
+      const metadata = clip.clip_metadata || {}
+      return {
+        id: clip.id,
+        title: clip.title,
+        generated_title: clip.title,
+        start_time: formatSecondsToTime(clip.start_time),
+        end_time: formatSecondsToTime(clip.end_time),
+        duration: clip.duration || 0,
+        final_score: clip.score || 0,
+        recommend_reason: metadata.recommend_reason || '',
+        outline: metadata.outline || '',
+        // 只使用metadata中的content，避免使用description（可能是转写文本）
+        content: metadata.content || [],
+        chunk_index: metadata.chunk_index || 0
+      }
+    })
   },
 
   // 获取项目合集

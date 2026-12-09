@@ -2,7 +2,7 @@
 切片API路由
 """
 
-from typing import List, Optional
+from typing import List, Optional, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from ...core.database import get_db
@@ -170,19 +170,27 @@ async def get_clips(
     size: int = Query(20, ge=1, le=100, description="Page size"),
     project_id: Optional[str] = Query(None, description="Filter by project ID"),
     status: Optional[ClipStatus] = Query(None, description="Filter by status"),
+    search: Optional[str] = Query(None, description="Case-insensitive search in title and description"),
+    tags: Optional[str] = Query(None, description="Comma-separated tags; match any exact tag"),
+    min_score: Optional[float] = Query(None, ge=0, le=10, description="Minimum score (inclusive)"),
+    max_score: Optional[float] = Query(None, ge=0, le=10, description="Maximum score (inclusive); inverted ranges return no results"),
+    sort_by: Literal["score", "start_time", "duration", "created_at"] = Query("created_at", description="Sort field"),
+    sort_order: Literal["asc", "desc"] = Query("desc", description="Sort direction"),
     clip_service: ClipService = Depends(get_clip_service)
 ):
     """Get paginated clips with optional filtering."""
     try:
         pagination = PaginationParams(page=page, size=size)
-        
-        filters = None
-        if project_id or status:
-            filters = ClipFilter(
-                project_id=project_id,
-                status=status
-            )
-        
+        filters = ClipFilter(
+            project_id=project_id,
+            status=status,
+            search=search,
+            tags=[tag.strip() for tag in tags.split(",") if tag.strip()] if tags else None,
+            min_score=min_score,
+            max_score=max_score,
+            sort_by=sort_by,
+            sort_order=sort_order
+        )
         return clip_service.get_clips_paginated(pagination, filters)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
