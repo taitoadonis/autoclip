@@ -55,12 +55,20 @@ class ClipService(BaseService[Clip, ClipCreate, ClipUpdate, ClipResponse]):
         filters: Optional[ClipFilter] = None
     ) -> ClipListResponse:
         """Get paginated clips with filtering."""
-        filter_dict = {}
-        if filters:
-            filter_data = filters.model_dump()
-            filter_dict = {k: v for k, v in filter_data.items() if v is not None}
-        
-        items, pagination_response = self.get_paginated(pagination, filter_dict)
+        items, total = self.repository.query_clips_paginated(
+            filters or ClipFilter(),
+            skip=(pagination.page - 1) * pagination.size,
+            limit=pagination.size
+        )
+        pages = (total + pagination.size - 1) // pagination.size
+        pagination_response = PaginationResponse(
+            page=pagination.page,
+            size=pagination.size,
+            total=total,
+            pages=pages,
+            has_next=pagination.page < pages,
+            has_prev=pagination.page > 1
+        )
         
         # Convert to response schemas (simplified)
         clip_responses = []

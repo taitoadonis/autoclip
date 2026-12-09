@@ -787,3 +787,35 @@ body { font-family: var(--ac-font-sans) !important; }
 .upload-area { background: var(--ac-line-2) !important; border: 2px dashed var(--ac-line) !important; }
 .upload-area:hover { border-color: var(--ac-accent) !important; background: color-mix(in srgb, var(--ac-accent) 6%, var(--ac-card)) !important; box-shadow: var(--ac-shadow) !important; }
 .upload-area.dragover { border-color: var(--ac-accent) !important; background: color-mix(in srgb, var(--ac-accent) 10%, var(--ac-card)) !important; }
+
+.clip-query-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+.clip-query-control {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--ac-sub);
+  font: 500 13px var(--ac-font-sans);
+}
+.clip-query-search { flex: 1 1 240px; }
+.clip-query-control input, .clip-query-control select {
+  min-height: 40px;
+  min-width: 120px;
+  width: 100%;
+  padding: 8px 16px;
+  border: 1px solid var(--ac-line);
+  border-radius: 16px;
+  background: var(--ac-card);
+  color: var(--ac-ink);
+  font: 400 14px var(--ac-font-sans);
+}
+.clip-query-control input::placeholder { color: var(--ac-muted); }
+.clip-query-control input:focus-visible, .clip-query-control select:focus-visible {
+  outline: 2px solid var(--ac-accent);
+  outline-offset: 2px;
+}

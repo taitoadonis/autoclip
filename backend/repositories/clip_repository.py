@@ -5,16 +5,62 @@
 
 from typing import List, Optional, Dict, Any
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, asc, func
+from sqlalchemy import desc, asc, func, or_, select, cast
 from pathlib import Path
 from .base import BaseRepository
 from ..models.clip import Clip, ClipStatus
+from ..schemas.clip import ClipFilter
 
 class ClipRepository(BaseRepository[Clip]):
     """切片Repository类"""
     
     def __init__(self, db: Session):
         super().__init__(Clip, db)
+
+    def query_clips_paginated(
+        self, filters: ClipFilter, skip: int = 0, limit: int = 20
+    ) -> tuple[List[Clip], int]:
+        """Filter and sort before pagination; inverted score ranges return no rows."""
+        query = self.db.query(self.model)
+        if filters.project_id is not None:
+            query = query.filter(self.model.project_id == filters.project_id)
+        if filters.status is not None:
+            query = query.filter(self.model.status == filters.status.value)
+        if filters.search:
+            query = query.filter(or_(
+                self.model.title.icontains(filters.search, autoescape=True),
+                self.model.description.icontains(filters.search, autoescape=True)
+            ))
+        if filters.tags:
+            if self.db.get_bind().dialect.name == "postgresql":
+                from sqlalchemy.dialects.postgresql import JSONB
+
+                tags_json = cast(self.model.tags, JSONB)
+                query = query.filter(or_(*[
+                    tags_json.contains([tag]) for tag in filters.tags
+                ]))
+            else:
+                # EXISTS avoids duplicates when a clip has several matching tags.
+                tag_values = func.json_each(self.model.tags).table_valued("value")
+                query = query.filter(
+                    func.json_type(self.model.tags) == "array",
+                    select(1).select_from(tag_values).where(
+                        tag_values.c.value.in_(filters.tags)
+                    ).correlate(self.model).exists()
+                )
+        if filters.min_score is not None:
+            query = query.filter(self.model.score >= filters.min_score)
+        if filters.max_score is not None:
+            query = query.filter(self.model.score <= filters.max_score)
+
+        total = query.count()
+        sort_column = getattr(self.model, filters.sort_by)
+        direction = asc if filters.sort_order == "asc" else desc
+        # Unscored clips always come last; ID breaks ties across page boundaries.
+        items = query.order_by(
+            sort_column.is_(None).asc(), direction(sort_column), self.model.id.asc()
+        ).offset(skip).limit(limit).all()
+        return items, total
     
     def get_by_project(self, project_id: str) -> List[Clip]:
         """

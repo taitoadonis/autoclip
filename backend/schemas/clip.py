@@ -3,7 +3,7 @@ Clip-related Pydantic schemas.
 """
 
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Literal
 from enum import Enum
 from pydantic import BaseModel, Field
 
@@ -74,7 +74,9 @@ class ClipFilter(BaseSchema):
     """Schema for clip filtering."""
     project_id: Optional[str] = Field(default=None, description="Filter by project ID")
     status: Optional[ClipStatus] = Field(default=None, description="Filter by status")
-    min_score: Optional[float] = Field(default=None, ge=0, description="Minimum score")
-    max_score: Optional[float] = Field(default=None, le=10, description="Maximum score")
-    tags: Optional[List[str]] = Field(default=None, description="Filter by tags")
-    search: Optional[str] = Field(default=None, description="Search in title and content")
+    min_score: Optional[float] = Field(default=None, ge=0, le=10, description="Minimum score (inclusive)")
+    max_score: Optional[float] = Field(default=None, ge=0, le=10, description="Maximum score (inclusive); inverted ranges return no results")
+    tags: Optional[List[str]] = Field(default=None, description="Match any exact tag")
+    search: Optional[str] = Field(default=None, description="Case-insensitive search in title and description")
+    sort_by: Literal["score", "start_time", "duration", "created_at"] = Field(default="created_at", description="Sort field")
+    sort_order: Literal["asc", "desc"] = Field(default="desc", description="Sort direction")

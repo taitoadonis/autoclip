@@ -9,8 +9,7 @@ import {
   Alert, 
   Spin, 
   Empty,
-  message,
-  Radio
+  message
 } from 'antd'
 import { 
   ArrowLeftOutlined, 
@@ -18,7 +17,7 @@ import {
   PlusOutlined
 } from '@ant-design/icons'
 import { useProjectStore, Clip, Collection } from '../store/useProjectStore'
-import { projectApi } from '../services/api'
+import { projectApi, ClipQueryParams } from '../services/api'
 import ClipCard from '../components/ClipCard'
 import CollectionCard from '../components/CollectionCard'
 import CollectionPreviewModal from '../components/CollectionPreviewModal'
@@ -48,10 +47,46 @@ const ProjectDetailPage: React.FC = () => {
   
   const [statusLoading, setStatusLoading] = useState(false)
   const [showCreateCollection, setShowCreateCollection] = useState(false)
-  const [sortBy, setSortBy] = useState<'time' | 'score'>('score')
+  const [sortBy, setSortBy] = useState<NonNullable<ClipQueryParams['sort_by']>>('score')
+  const [sortOrder, setSortOrder] = useState<NonNullable<ClipQueryParams['sort_order']>>('desc')
+  const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
+  const [clipStatus, setClipStatus] = useState<ClipQueryParams['status']>()
+  const [minScore, setMinScore] = useState<number>()
+  const [filteredClips, setFilteredClips] = useState<Clip[]>([])
+  const [clipsLoading, setClipsLoading] = useState(false)
+  const [clipsError, setClipsError] = useState(false)
+  const [clipsReload, setClipsReload] = useState(0)
   const [showCollectionDetail, setShowCollectionDetail] = useState(false)
   const [selectedCollection, setSelectedCollection] = useState<Collection | null>(null)
   const { generateAndDownloadCollectionVideo } = useCollectionVideoDownload()
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 300)
+    return () => window.clearTimeout(timer)
+  }, [search])
+
+  useEffect(() => {
+    if (!id || currentProject?.id !== id || currentProject.status !== 'completed') return
+    let active = true
+    setClipsLoading(true)
+    setClipsError(false)
+    setFilteredClips([])
+    projectApi.getClips(id, {
+      search: debouncedSearch || undefined,
+      status: clipStatus,
+      min_score: minScore,
+      sort_by: sortBy,
+      sort_order: sortOrder
+    }).then((clips) => {
+      if (active) setFilteredClips(clips)
+    }).catch(() => {
+      if (active) setClipsError(true)
+    }).finally(() => {
+      if (active) setClipsLoading(false)
+    })
+    return () => { active = false }
+  }, [id, currentProject?.id, currentProject?.status, debouncedSearch, clipStatus, minScore, sortBy, sortOrder, clipsReload])
 
   useEffect(() => {
     if (!id) return
@@ -88,6 +123,7 @@ const ProjectDetailPage: React.FC = () => {
           upsertProject(projectWithData)
         } catch (error) {
           console.error('Failed to load clips/collections:', error)
+          message.error('加载完整切片或合集失败，请刷新页面后重试')
           // 即使clips/collections加载失败，也设置项目基本信息
           setCurrentProject(project)
         }
@@ -191,30 +227,6 @@ const ProjectDetailPage: React.FC = () => {
     } catch (error) {
       console.error('Failed to add clip to collection:', error)
       message.error('添加切片失败')
-    }
-  }
-
-  const getSortedClips = () => {
-    if (!currentProject?.clips) return []
-    const clips = [...currentProject.clips]
-    
-    if (sortBy === 'score') {
-      return clips.sort((a, b) => b.final_score - a.final_score)
-    } else {
-      // 按时间排序 - 将时间字符串转换为秒数进行比较
-      return clips.sort((a, b) => {
-        const getTimeInSeconds = (timeStr: string) => {
-          const parts = timeStr.split(':')
-          const hours = parseInt(parts[0])
-          const minutes = parseInt(parts[1])
-          const seconds = parseFloat(parts[2].replace(',', '.'))
-          return hours * 3600 + minutes * 60 + seconds
-        }
-        
-        const aTime = getTimeInSeconds(a.start_time)
-        const bTime = getTimeInSeconds(b.start_time)
-        return aTime - bTime
-      })
     }
   }
 
@@ -348,110 +360,96 @@ const ProjectDetailPage: React.FC = () => {
           )}
           
           {/* 视频片段区域 */}
-          <Card 
+          <Card
             style={{
               borderRadius: '16px',
-              border: '1px solid #303030',
+              border: '1px solid var(--ac-line)',
               background: 'var(--ac-card)'
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '24px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '24px', marginBottom: '24px' }}>
               <div>
-                <Title level={4} style={{ margin: 0, color: '#ffffff', fontWeight: 600 }}>视频片段</Title>
-                <Text type="secondary" style={{ color: 'var(--ac-sub)', fontSize: '14px' }}>
-                  AI 已为您生成了 {currentProject.clips?.length || 0} 个精彩片段
+                <Title level={4} style={{ margin: 0, color: 'var(--ac-ink)', fontWeight: 600 }}>视频片段</Title>
+                <Text type="secondary" style={{ fontSize: '13px', fontFamily: 'var(--ac-font-mono)' }}>
+                  {clipsLoading ? '加载中' : `显示 ${filteredClips.length} / ${currentProject.clips?.length || 0} 个片段`}
                 </Text>
               </div>
-              
-              <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-                {/* 排序控件 - 暗黑主题优化 */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                  <Text style={{ fontSize: '13px', color: 'var(--ac-sub)', fontWeight: 500 }}>排序</Text>
-                  <Radio.Group
-                    value={sortBy}
-                    onChange={(e) => setSortBy(e.target.value)}
-                    size="small"
-                    buttonStyle="solid"
-                    style={{
-                      ['--ant-radio-button-bg' as string]: 'transparent',
-                      ['--ant-radio-button-checked-bg' as string]: '#1890ff',
-                      ['--ant-radio-button-color' as string]: 'var(--ac-sub)',
-                      ['--ant-radio-button-checked-color' as string]: '#ffffff'
-                    }}
-                  >
-                    <Radio.Button 
-                       value="time" 
-                       style={{ 
-                         fontSize: '13px',
-                         height: '32px',
-                         lineHeight: '30px',
-                         padding: '0 16px',
-                         background: sortBy === 'time' ? 'var(--ac-cta-bg)' : 'var(--ac-line)',
-                         border: sortBy === 'time' ? '1px solid #1890ff' : '1px solid var(--ac-line)',
-                         color: sortBy === 'time' ? '#ffffff' : 'var(--ac-sub)',
-                         borderRadius: '6px 0 0 6px',
-                         fontWeight: sortBy === 'time' ? 600 : 400,
-                         boxShadow: sortBy === 'time' ? '0 2px 8px rgba(24, 144, 255, 0.3)' : 'none',
-                         transition: 'all 0.2s ease'
-                       }}
-                     >
-                       时间
-                     </Radio.Button>
-                     <Radio.Button 
-                       value="score" 
-                       style={{ 
-                         fontSize: '13px',
-                         height: '32px',
-                         lineHeight: '30px',
-                         padding: '0 16px',
-                         background: sortBy === 'score' ? 'var(--ac-cta-bg)' : 'var(--ac-line)',
-                         border: sortBy === 'score' ? '1px solid #1890ff' : '1px solid var(--ac-line)',
-                         borderLeft: 'none',
-                         color: sortBy === 'score' ? '#ffffff' : 'var(--ac-sub)',
-                         borderRadius: '0 6px 6px 0',
-                         fontWeight: sortBy === 'score' ? 600 : 400,
-                         boxShadow: sortBy === 'score' ? '0 2px 8px rgba(24, 144, 255, 0.3)' : 'none',
-                         transition: 'all 0.2s ease'
-                       }}
-                     >
-                       评分
-                     </Radio.Button>
-                  </Radio.Group>
-                </div>
-                
-                <Space>
-                  {(!currentProject.collections || currentProject.collections.length === 0) && (
-                    <Button 
-                      type="primary" 
-                      icon={<PlusOutlined />}
-                      onClick={() => setShowCreateCollection(true)}
-                      style={{
-                        borderRadius: '8px',
-                        background: 'var(--ac-accent)',
-                        border: 'none',
-                        fontWeight: 500,
-                        height: '40px',
-                        padding: '0 20px',
-                        fontSize: '14px'
-                      }}
-                    >
-                      创建合集
-                    </Button>
-                  )}
-                </Space>
-              </div>
+              {(!currentProject.collections || currentProject.collections.length === 0) && (
+                <Button
+                  type="primary"
+                  icon={<PlusOutlined />}
+                  onClick={() => setShowCreateCollection(true)}
+                  style={{ borderRadius: '999px', height: '40px', padding: '0 24px' }}
+                >
+                  创建合集
+                </Button>
+              )}
             </div>
-            
-            {currentProject.clips && currentProject.clips.length > 0 ? (
+
+            <div className="clip-query-toolbar">
+              <label className="clip-query-control clip-query-search">
+                <span>搜索</span>
+                <input
+                  type="search"
+                  placeholder="搜索标题或描述"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+              </label>
+              <label className="clip-query-control">
+                <span>状态</span>
+                <select value={clipStatus || ''} onChange={(event) => setClipStatus(event.target.value as ClipQueryParams['status'] || undefined)}>
+                  <option value="">全部状态</option>
+                  <option value="pending">待处理</option>
+                  <option value="processing">处理中</option>
+                  <option value="completed">已完成</option>
+                  <option value="failed">失败</option>
+                </select>
+              </label>
+              <label className="clip-query-control">
+                <span>最低评分</span>
+                <select value={minScore ?? ''} onChange={(event) => setMinScore(event.target.value === '' ? undefined : Number(event.target.value))}>
+                  <option value="">不限评分</option>
+                  {Array.from({ length: 11 }, (_, score) => <option key={score} value={score}>{score} 分及以上</option>)}
+                </select>
+              </label>
+              <label className="clip-query-control">
+                <span>排序</span>
+                <select value={sortBy} onChange={(event) => setSortBy(event.target.value as NonNullable<ClipQueryParams['sort_by']>)}>
+                  <option value="score">评分</option>
+                  <option value="start_time">开始时间</option>
+                  <option value="duration">时长</option>
+                  <option value="created_at">创建时间</option>
+                </select>
+              </label>
+              <label className="clip-query-control">
+                <span>顺序</span>
+                <select value={sortOrder} onChange={(event) => setSortOrder(event.target.value as NonNullable<ClipQueryParams['sort_order']>)}>
+                  <option value="desc">降序</option>
+                  <option value="asc">升序</option>
+                </select>
+              </label>
+            </div>
+
+            {clipsLoading ? (
+              <div style={{ padding: '56px', textAlign: 'center' }}><Spin /></div>
+            ) : clipsError ? (
+              <Alert
+                type="error"
+                message="加载切片失败"
+                description="未显示部分结果，请重试。"
+                action={<Button onClick={() => setClipsReload((value) => value + 1)}>重试</Button>}
+              />
+            ) : filteredClips.length > 0 ? (
               <div 
                 style={{
                   display: 'grid',
                   gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
-                  gap: '20px',
+                  gap: '24px',
                   padding: '8px 0'
                 }}
               >
-                {getSortedClips().map((clip) => (
+                {filteredClips.map((clip) => (
                   <ClipCard
                     key={clip.id}
                     clip={clip}
@@ -459,6 +457,7 @@ const ProjectDetailPage: React.FC = () => {
                     videoUrl={projectApi.getClipVideoUrl(currentProject.id, clip.id, clip.title || clip.generated_title)}
                     onDownload={(clipId) => projectApi.downloadVideo(currentProject.id, clipId)}
                     onClipUpdate={(clipId: string, updates: Partial<Clip>) => {
+                      setFilteredClips((clips) => clips.map((clip) => clip.id === clipId ? { ...clip, ...updates } : clip))
                       // 更新本地状态
                       if (currentProject) {
                         const updatedProject = {
@@ -474,18 +473,18 @@ const ProjectDetailPage: React.FC = () => {
                 ))}
               </div>
             ) : (
-              <div style={{ 
-                padding: '60px 0',
+              <div style={{
+                padding: '56px 0',
                 textAlign: 'center',
-                background: 'var(--ac-line)',
-                borderRadius: '12px',
+                background: 'var(--ac-line-2)',
+                borderRadius: '16px',
                 border: '1px dashed var(--ac-line)'
               }}>
-                <Empty 
+                <Empty
                   description={
-                    <Text style={{ color: '#888', fontSize: '14px' }}>暂无视频片段</Text>
+                    <Text type="secondary">没有符合条件的视频片段</Text>
                   }
-                  image={<PlayCircleOutlined style={{ fontSize: '48px', color: '#555' }} />}
+                  image={<PlayCircleOutlined style={{ fontSize: '48px', color: 'var(--ac-muted)' }} />}
                 />
               </div>
             )}
