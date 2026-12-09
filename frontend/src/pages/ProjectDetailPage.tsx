@@ -468,6 +468,7 @@ const ProjectDetailPage: React.FC = () => {
                         }
                         setCurrentProject(updatedProject)
                       }
+                      setClipsReload((value) => value + 1)
                     }}
                   />
                 ))}
