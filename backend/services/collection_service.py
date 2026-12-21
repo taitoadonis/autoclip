@@ -110,65 +110,19 @@ class CollectionService(BaseService[Collection, CollectionCreate, CollectionUpda
         )
     
     def delete_collection_with_filesystem_update(self, collection_id: str) -> bool:
-        """删除合集并更新文件系统的删除记录"""
-        import logging
-        import json
-        from pathlib import Path
-        from datetime import datetime
+        """Delete only when the database/source IDs are reliably recorded for both sync entrances."""
         from ..core.path_utils import get_project_directory
-        
-        logger = logging.getLogger(__name__)
-        
-        # 获取合集信息
+        from .deletion_record_service import deletion_record_transaction
         collection = self.get(collection_id)
         if not collection:
             return False
-        
-        project_id = collection.project_id
         deleted_ids = [collection_id]
         original_id = (collection.collection_metadata or {}).get('original_id')
         if original_id is not None:
             deleted_ids.append(str(original_id))
-        
-        # 删除数据库记录
-        success = self.delete(collection_id)
-        if not success:
-            return False
-        
-        # 更新文件系统的删除记录
-        try:
-            project_dir = get_project_directory(project_id)
-            deleted_collections_file = project_dir / "deleted_collections.json"
-            
-            # 读取现有的删除记录
-            deleted_collections = []
-            if deleted_collections_file.exists():
-                try:
-                    with open(deleted_collections_file, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                        deleted_collections = data.get('deleted_collection_ids', [])
-                except Exception as e:
-                    logger.warning(f"读取删除记录文件失败: {e}")
-            
-            # Record both the database ID and filesystem ID to prevent sync resurrection.
-            if any(cid not in deleted_collections for cid in deleted_ids):
-                deleted_collections = list(dict.fromkeys(deleted_collections + deleted_ids))
-                
-                # 保存更新后的删除记录
-                deleted_data = {
-                    'deleted_collection_ids': deleted_collections,
-                    'last_updated': datetime.now().isoformat()
-                }
-                
-                with open(deleted_collections_file, 'w', encoding='utf-8') as f:
-                    json.dump(deleted_data, f, ensure_ascii=False, indent=2)
-                
-                logger.info(f"已更新删除记录文件: {deleted_collections_file}")
-            
-        except Exception as e:
-            logger.error(f"更新删除记录文件失败: {e}")
-            # 即使文件更新失败，数据库删除已经成功，所以返回True
-        
+        project_dir = get_project_directory(collection.project_id)
+        with deletion_record_transaction(self.db, project_dir, 'collection', deleted_ids):
+            self.repository.delete(collection_id, auto_commit=False)
         return True
     
     def get_collections_by_project(self, project_id: str, skip: int = 0, limit: int = 100) -> List[Collection]:

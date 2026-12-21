@@ -191,6 +191,8 @@ class DataSyncService:
                         break
                     except Exception as e:
                         logger.warning(f"读取切片文件失败 {clips_file}: {e}")
+                        if not auto_commit:
+                            raise
                 else:
                     logger.info(f"切片文件不存在: {clips_file}")
             
@@ -203,6 +205,8 @@ class DataSyncService:
                 clips_data = clips_data["clips"]
             elif not isinstance(clips_data, list):
                 logger.warning(f"项目 {project_id} 切片数据格式不正确")
+                if not auto_commit:
+                    raise ValueError('Clip import data must be a list')
                 return 0
             
             synced_count = 0
@@ -318,6 +322,9 @@ class DataSyncService:
                     
                 except Exception as e:
                     logger.error(f"同步切片失败: {e}")
+                    # Transactional resync cannot commit deletions after skipping a failed import.
+                    if not auto_commit:
+                        raise
                     continue
             
             if auto_commit:

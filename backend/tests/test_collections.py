@@ -653,3 +653,190 @@ def test_bulk_clip_delete_preserves_repository_transaction_contract(client, db):
     assert repo.bulk_delete(['a', 'c', 'a', 'missing']) == 2
     invariant(db, cid, ['b'])
     assert repo.delete('missing') is False
+
+
+@pytest.mark.parametrize('bad_title', [None, 123])
+def test_resync_real_import_error_rolls_back_everything(client, db, temp_project_dir, monkeypatch, bad_title):
+    from backend.core import config
+    monkeypatch.setattr(config, 'get_data_directory', lambda: temp_project_dir)
+    source_dir = temp_project_dir / 'projects' / 'p'
+    source_dir.mkdir(parents=True)
+    source = [{'id': index + 1, 'generated_title': title,
+               'start_time': '00:00:00', 'end_time': '00:00:10'}
+              for index, title in enumerate(['valid before', bad_title, 'valid after'])]
+    (source_dir / 'clips_metadata.json').write_text(json.dumps(source))
+    cid = create(client, ['c', 'a', 'b'])
+    export = temp_project_dir / 'export.mp4'
+    export.write_bytes(b'unchanged export')
+    db.get(Collection, cid).export_path = str(export)
+    db.commit()
+    response = client.post('/api/v1/clips/resync-project', params={'project_id': 'p'})
+    assert response.status_code == 500, response.text
+    assert {clip.id for clip in db.query(Clip).filter_by(project_id='p')} == {'a', 'b', 'c', 'd'}
+    invariant(db, cid, ['c', 'a', 'b'])
+    assert client.get(f'/api/v1/files/collections/{cid}/download').content == b'unchanged export'
+    assert not (temp_project_dir / 'deleted_clips.json').exists()
+
+
+@pytest.mark.parametrize('failure', ['write', 'commit'])
+@pytest.mark.parametrize('existing_record', [False, True])
+def test_collection_delete_failure_restores_database_and_record(
+    client, db, temp_project_dir, monkeypatch, failure, existing_record
+):
+    import os
+    cid = create(client, ['a', 'b'])
+    db.get(Collection, cid).collection_metadata = {
+        **db.get(Collection, cid).collection_metadata, 'original_id': 7}
+    db.commit()
+    record = temp_project_dir / 'deleted_collections.json'
+    if existing_record:
+        record.write_text(json.dumps({'deleted_collection_ids': ['older'], 'custom': 'keep'}))
+    previous = record.read_text() if existing_record else None
+    def fail(*args, **kwargs):
+        raise OSError(f'forced {failure} failure')
+    if failure == 'write':
+        replace = os.replace
+        def fail_record(source, destination):
+            if str(destination) == str(record):
+                fail()
+            return replace(source, destination)
+        monkeypatch.setattr(os, 'replace', fail_record)
+    else:
+        monkeypatch.setattr(db, 'commit', fail)
+    response = client.delete(f'/api/v1/collections/{cid}')
+    assert response.status_code == 400, response.text
+    assert f'forced {failure} failure' in response.json()['detail']
+    invariant(db, cid, ['a', 'b'])
+    assert (record.read_text() if record.exists() else None) == previous
+
+
+@pytest.mark.parametrize('failed_clip', [None, 'a', 'b'])
+def test_concurrent_clip_deletions_preserve_records_and_failure_recovery(tmp_path, monkeypatch, failed_clip):
+    import fcntl
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from backend.core import path_utils
+    from backend.services.clip_service import ClipService
+    from backend.services.data_sync_service import DataSyncService
+    from backend.services import deletion_record_service as records
+    monkeypatch.setattr(path_utils, 'get_project_directory', lambda _: tmp_path)
+    replace = records._replace_record
+    def checked_replace(record, contents):
+        with (tmp_path / '.deletion_records.lock').open('a') as probe:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        replace(record, contents)
+    monkeypatch.setattr(records, '_replace_record', checked_replace)
+    engine = create_engine(f'sqlite:///{tmp_path / "deletions.db"}',
+                           connect_args={'check_same_thread': False})
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(Project(id='p', name='Concurrent deletion'))
+        session.flush()
+        session.add_all([Clip(id=cid, project_id='p', title=cid, start_time=0, end_time=10,
+                              duration=10, clip_metadata={'id': f'source-{cid}'}) for cid in ['a', 'b']])
+        session.commit()
+        cid = CollectionService(session).create_collection(
+            CollectionCreate(project_id='p', name='Members', clip_ids=['a', 'b'])).id
+    barrier = Barrier(2)
+    def delete(clip_id):
+        with Session(engine, autoflush=False) as session:
+            service = ClipService(session)
+            get = service.get
+            def together(id):
+                clip = get(id)
+                barrier.wait(timeout=10)
+                return clip
+            service.get = together
+            commit = session.commit
+            def checked_commit():
+                # Separate opens also conflict within a process: prove the lock spans commit/restore.
+                with (tmp_path / '.deletion_records.lock').open('a') as probe:
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if clip_id == failed_clip:
+                    raise RuntimeError('forced concurrent commit failure')
+                commit()
+            session.commit = checked_commit
+            app = FastAPI()
+            app.include_router(clips.router, prefix='/api/v1/clips')
+            app.dependency_overrides[clips.get_clip_service] = lambda: service
+            with TestClient(app) as api:
+                return api.delete(f'/api/v1/clips/{clip_id}').status_code
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            statuses = dict(zip(['a', 'b'], executor.map(delete, ['a', 'b'])))
+        assert statuses == {clip: 400 if clip == failed_clip else 200 for clip in ['a', 'b']}
+        succeeded = {clip for clip in ['a', 'b'] if clip != failed_clip}
+        deleted = json.loads((tmp_path / 'deleted_clips.json').read_text())['deleted_clip_ids']
+        assert set(deleted) == succeeded | {f'source-{clip}' for clip in succeeded}
+        assert list(tmp_path.glob('.deleted_clips.json.*')) == []
+        with Session(engine, autoflush=False) as session:
+            remaining = [failed_clip] if failed_clip else []
+            invariant(session, cid, remaining)
+            (tmp_path / 'clips_metadata.json').write_text(json.dumps([
+                {'id': f'source-{clip}', 'generated_title': clip,
+                 'start_time': '00:00:00', 'end_time': '00:00:10'} for clip in ['a', 'b']]))
+            assert DataSyncService(session)._sync_clips_from_filesystem('p', tmp_path) == 0
+            assert {clip.id for clip in session.query(Clip)} == set(remaining)
+            invariant(session, cid, remaining)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize('kind', ['clip', 'collection'])
+@pytest.mark.parametrize('failure', ['temporary_write', 'publish', 'directory_sync'])
+def test_deletion_record_io_failure_rolls_back(client, db, temp_project_dir, monkeypatch, kind, failure):
+    from backend.services import deletion_record_service as records
+    cid = create(client, ['a', 'b'])
+    record = temp_project_dir / f'deleted_{kind}s.json'
+    previous = json.dumps({f'deleted_{kind}_ids': ['older']})
+    record.write_text(previous)
+    if failure == 'temporary_write':
+        def fail_file(descriptor):
+            raise OSError('forced temporary write failure')
+        monkeypatch.setattr(records.os, 'fsync', fail_file)
+    elif failure == 'publish':
+        def fail_publish(*args):
+            raise OSError('forced publication failure')
+        monkeypatch.setattr(records.os, 'replace', fail_publish)
+    else:
+        sync = records._sync_directory
+        attempts = []
+        def fail_once(directory):
+            attempts.append(directory)
+            if len(attempts) == 1:
+                raise OSError('forced directory sync failure')
+            sync(directory)
+        monkeypatch.setattr(records, '_sync_directory', fail_once)
+    path = '/api/v1/clips/a' if kind == 'clip' else f'/api/v1/collections/{cid}'
+    response = client.delete(path)
+    assert response.status_code == 400, response.text
+    invariant(db, cid, ['a', 'b'])
+    assert db.get(Clip, 'a') is not None
+    assert record.read_text() == previous
+    assert list(temp_project_dir.glob(f'.{record.name}.*')) == []
+
+
+def test_ordinary_sync_still_skips_invalid_individual_import(db, temp_project_dir, monkeypatch):
+    from backend.core import path_utils
+    from backend.services.data_sync_service import DataSyncService
+    monkeypatch.setattr(path_utils, 'get_project_directory', lambda _: temp_project_dir)
+    (temp_project_dir / 'clips_metadata.json').write_text(json.dumps([
+        {'id': 1, 'generated_title': None}, {'id': 2, 'generated_title': 'new valid'}]))
+    assert DataSyncService(db)._sync_clips_from_filesystem('p', temp_project_dir) == 1
+    assert db.query(Clip).filter_by(title='new valid').count() == 1
+
+
+@pytest.mark.parametrize('contents', ['{invalid JSON', '{"unexpected": "format"}'])
+def test_resync_invalid_source_rolls_back(client, db, temp_project_dir, monkeypatch, contents):
+    from backend.core import config
+    monkeypatch.setattr(config, 'get_data_directory', lambda: temp_project_dir)
+    source_dir = temp_project_dir / 'projects' / 'p'
+    source_dir.mkdir(parents=True)
+    (source_dir / 'clips_metadata.json').write_text(contents)
+    cid = create(client, ['a', 'b'])
+    response = client.post('/api/v1/clips/resync-project', params={'project_id': 'p'})
+    assert response.status_code == 500, response.text
+    invariant(db, cid, ['a', 'b'])
+    assert {clip.id for clip in db.query(Clip).filter_by(project_id='p')} == {'a', 'b', 'c', 'd'}

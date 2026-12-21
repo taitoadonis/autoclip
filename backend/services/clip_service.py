@@ -22,37 +22,18 @@ class ClipService(BaseService[Clip, ClipCreate, ClipUpdate, ClipResponse]):
         self.db = db
 
     def delete(self, id: str) -> bool:
-        import json
-        from datetime import datetime
         from ..core.path_utils import get_project_directory
+        from .deletion_record_service import deletion_record_transaction
         clip = self.get(id)
         if clip is None:
             return False
         metadata = clip.clip_metadata or {}
         ids = [id] + [str(metadata[key]) for key in ['id', 'original_id', 'clip_id']
                       if metadata.get(key) is not None]
-        record = get_project_directory(clip.project_id) / 'deleted_clips.json'
-        previous = record.read_text(encoding='utf-8') if record.exists() else None
-        deleted = json.loads(previous).get('deleted_clip_ids', []) if previous is not None else []
-        written = False
-        try:
+        # Record database/source IDs and commit under the same project deletion lock.
+        with deletion_record_transaction(self.db, get_project_directory(clip.project_id), 'clip', ids):
             self.repository.delete(id, auto_commit=False)
-            # Record both database and source IDs; maintenance/resync must not create user tombstones.
-            record.write_text(json.dumps({
-                'deleted_clip_ids': list(dict.fromkeys([str(cid) for cid in deleted] + ids)),
-                'last_updated': datetime.now().isoformat()
-            }, ensure_ascii=False, indent=2), encoding='utf-8')
-            written = True
-            self.db.commit()
-            return True
-        except Exception:
-            self.db.rollback()
-            if written:
-                if previous is None:
-                    record.unlink()
-                else:
-                    record.write_text(previous, encoding='utf-8')
-            raise
+        return True
 
     def resync_project(self, project_id: str, project_dir) -> tuple[int, int]:
         from ..repositories.collection_repository import CollectionRepository
