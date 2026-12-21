@@ -64,6 +64,8 @@ class ClipService(BaseService[Clip, ClipCreate, ClipUpdate, ClipResponse]):
         
         # Convert to response schemas (simplified)
         clip_responses = []
+        from ..repositories.collection_repository import CollectionRepository
+        memberships = CollectionRepository(self.db).get_clip_collections([clip.id for clip in items])
         for clip in items:
             status_obj = getattr(clip, 'status', None)
             status_value = status_obj.value if hasattr(status_obj, 'value') else 'pending'
@@ -83,7 +85,7 @@ class ClipService(BaseService[Clip, ClipCreate, ClipUpdate, ClipResponse]):
                 clip_metadata=getattr(clip, 'clip_metadata', {}) or {},
                 created_at=getattr(clip, 'created_at', None) if isinstance(getattr(clip, 'created_at', None), (type(None), __import__('datetime').datetime)) else None,
                 updated_at=getattr(clip, 'updated_at', None) if isinstance(getattr(clip, 'updated_at', None), (type(None), __import__('datetime').datetime)) else None,
-                collection_ids=[]
+                collection_ids=memberships[clip.id]
             ))
         
         return ClipListResponse(

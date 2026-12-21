@@ -6,7 +6,7 @@
 import enum
 from typing import Optional
 from sqlalchemy import Column, String, Integer, Float, ForeignKey, Enum, JSON, DateTime, Text
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, object_session
 from .base import BaseModel
 
 class ClipStatus(str, enum.Enum):
@@ -133,6 +133,18 @@ class Clip(BaseModel):
         back_populates="clips"
     )
     
+    @property
+    def collection_ids(self):
+        from .collection import clip_collection
+        db = object_session(self)
+        if db is None:
+            return []
+        return list(db.execute(clip_collection.select().with_only_columns(
+            clip_collection.c.collection_id
+        ).where(clip_collection.c.clip_id == self.id).order_by(
+            clip_collection.c.collection_id
+        )).scalars())
+
     def __repr__(self):
         return f"<Clip(id={self.id}, title='{self.title}', duration={self.duration}s)>"
     

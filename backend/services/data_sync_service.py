@@ -475,36 +475,12 @@ class DataSyncService:
                         collection.export_path = video_path  # 设置export_path
                         logger.info(f"更新现有合集: {collection.id}")
                     
-                    # 建立合集和切片的关联关系
-                    for i, clip_id in enumerate(uuid_clip_ids):
-                        try:
-                            # 检查切片是否存在
-                            clip = self.db.query(Clip).filter(Clip.id == clip_id).first()
-                            if clip:
-                                # 检查关联关系是否已存在
-                                from ..models.collection import clip_collection
-                                existing_relation = self.db.execute(
-                                    clip_collection.select().where(
-                                        clip_collection.c.clip_id == clip_id,
-                                        clip_collection.c.collection_id == collection.id
-                                    )
-                                ).first()
-                                
-                                if not existing_relation:
-                                    # 使用关联表插入记录
-                                    stmt = clip_collection.insert().values(
-                                        clip_id=clip_id,
-                                        collection_id=collection.id,
-                                        order_index=i
-                                    )
-                                    self.db.execute(stmt)
-                                    logger.info(f"建立合集 {collection.id} 和切片 {clip_id} 的关联关系")
-                                else:
-                                    logger.info(f"合集 {collection.id} 和切片 {clip_id} 的关联关系已存在")
-                            else:
-                                logger.warning(f"切片 {clip_id} 不存在，跳过关联")
-                        except Exception as e:
-                            logger.error(f"建立合集和切片关联关系失败: {e}")
+                    # Sync uses the same writer and preserves existing members.
+                    from ..repositories.collection_repository import CollectionRepository
+                    collection_repo = CollectionRepository(self.db)
+                    self.db.flush()
+                    existing_ids = collection_repo.get_memberships([collection.id])[collection.id]
+                    collection_repo.replace_members(collection, list(dict.fromkeys(existing_ids + uuid_clip_ids)))
                     
                     synced_count += 1
                     
@@ -654,6 +630,17 @@ class DataSyncService:
                 )
                 
                 self.db.add(collection)
+                self.db.flush()
+                from ..repositories.collection_repository import CollectionRepository
+                clips = self.db.query(Clip).filter(Clip.project_id == project_id).all()
+                mapping = {str(clip.id): clip.id for clip in clips}
+                for clip in clips:
+                    metadata = clip.clip_metadata or {}
+                    original_id = metadata.get('original_id', metadata.get('id'))
+                    if original_id is not None:
+                        mapping[str(original_id)] = clip.id
+                ids = [mapping[str(cid)] for cid in collection_data.get('clip_ids', []) if str(cid) in mapping]
+                CollectionRepository(self.db).replace_members(collection, ids)
                 collections_count += 1
                 logger.info(f"创建collection: {collection.name}")
             

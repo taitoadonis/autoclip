@@ -6,7 +6,7 @@
 import enum
 from typing import Optional, List
 from sqlalchemy import Column, String, Integer, ForeignKey, Enum, JSON, DateTime, Text, Table
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, object_session
 from .base import BaseModel
 
 class CollectionStatus(str, enum.Enum):
@@ -123,10 +123,15 @@ class Collection(BaseModel):
     
     @property
     def clip_ids(self) -> List[str]:
-        """获取切片ID列表"""
-        if self.collection_metadata and 'clip_ids' in self.collection_metadata:
-            return self.collection_metadata['clip_ids']
-        return []
+        """Ordered members from the authoritative association table."""
+        db = object_session(self)
+        if db is None:
+            return []
+        return list(db.execute(clip_collection.select().with_only_columns(
+            clip_collection.c.clip_id
+        ).where(clip_collection.c.collection_id == self.id).order_by(
+            clip_collection.c.order_index, clip_collection.c.clip_id
+        )).scalars())
     
     # 外键关联
     project_id = Column(
@@ -145,6 +150,7 @@ class Collection(BaseModel):
         "Clip", 
         secondary=clip_collection,
         back_populates="collections",
+        order_by=(clip_collection.c.order_index, clip_collection.c.clip_id),
         lazy="dynamic"
     )
     
@@ -167,29 +173,17 @@ class Collection(BaseModel):
         return self.status == CollectionStatus.ERROR
     
     def add_clip(self, clip, order_index=None):
-        """添加切片到合集"""
-        if order_index is None:
-            order_index = self.clips_count
-        
-        # 使用关联表添加切片
-        stmt = clip_collection.insert().values(
-            clip_id=clip.id,
-            collection_id=self.id,
-            order_index=order_index
-        )
-        # 这里需要在数据库会话中执行
-        self.clips_count += 1
-        return stmt
-    
+        from ..repositories.collection_repository import CollectionRepository
+        ids = self.clip_ids
+        if clip.id not in ids:
+            ids.insert(len(ids) if order_index is None else order_index, clip.id)
+        CollectionRepository(object_session(self)).replace_members(self, ids)
+
     def remove_clip(self, clip):
-        """从合集中移除切片"""
-        stmt = clip_collection.delete().where(
-            clip_collection.c.clip_id == clip.id,
-            clip_collection.c.collection_id == self.id
+        from ..repositories.collection_repository import CollectionRepository
+        CollectionRepository(object_session(self)).replace_members(
+            self, [cid for cid in self.clip_ids if cid != clip.id]
         )
-        current_count = int(self.clips_count) if self.clips_count else 0
-        self.clips_count = max(0, current_count - 1)
-        return stmt
     
     def calculate_total_duration(self):
         """计算合集总时长"""

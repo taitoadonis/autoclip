@@ -21,38 +21,90 @@ class CollectionService(BaseService[Collection, CollectionCreate, CollectionUpda
         self.db = db
     
     def create_collection(self, collection_data: CollectionCreate) -> Collection:
-        """Create a new collection with business logic."""
-        collection_dict = collection_data.model_dump()
-        return self.create(**collection_dict)
-    
+        data = collection_data.model_dump(exclude={'clip_ids', 'metadata'})
+        metadata = dict(collection_data.metadata or {})
+        ids = collection_data.clip_ids
+        if ids is None:
+            ids = metadata.get('clip_ids', [])
+        try:
+            ids = self.repository.validate_clip_ids(collection_data.project_id, ids)
+            collection = Collection(**data, collection_metadata=metadata)
+            self.db.add(collection)
+            self.db.flush()
+            self.repository.replace_members(collection, ids)
+            self.db.commit()
+            return collection
+        except Exception:
+            self.db.rollback()
+            raise
+
     def update_collection(self, collection_id: str, collection_data: CollectionUpdate) -> Optional[Collection]:
-        """Update a collection with business logic."""
-        # 获取所有字段，包括None值
-        all_data = collection_data.model_dump()
-        
-        # 过滤掉None值，但保留metadata字段
-        update_data = {k: v for k, v in all_data.items() if v is not None or k == 'metadata'}
-        
-        # 如果metadata字段存在，需要合并而不是覆盖
-        if 'metadata' in all_data:
-            # 获取当前合集的metadata
-            current_collection = self.get(collection_id)
-            if current_collection:
-                current_metadata = getattr(current_collection, 'collection_metadata', {}) or {}
-                new_metadata = collection_data.metadata or {}
-                
-                # 合并metadata，新值覆盖旧值
-                merged_metadata = {**current_metadata, **new_metadata}
-                # 使用正确的字段名 collection_metadata
-                update_data['collection_metadata'] = merged_metadata
-                # 移除错误的字段名
-                if 'metadata' in update_data:
-                    del update_data['metadata']
-        
-        if not update_data:
-            return self.get(collection_id)
-        
-        return self.update(collection_id, **update_data)
+        try:
+            collection = self.repository.get_for_update(collection_id)
+            if not collection:
+                return None
+            data = collection_data.model_dump(exclude_unset=True)
+            metadata = data.pop('metadata', None)
+            ids = data.pop('clip_ids', None)
+            if metadata is not None:
+                if ids is None:
+                    ids = metadata.get('clip_ids')
+                collection.collection_metadata = {**(collection.collection_metadata or {}), **metadata}
+            for key, value in data.items():
+                if value is not None:
+                    setattr(collection, key, value)
+            if ids is None:
+                ids = self.repository.get_memberships([collection_id])[collection_id]
+            self.repository.replace_members(collection, ids)
+            self.db.commit()
+            return collection
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def change_members(self, collection_id: str, clip_ids: List[str], operation: str) -> Optional[Collection]:
+        try:
+            collection = self.repository.get_for_update(collection_id)
+            if not collection:
+                return None
+            current = self.repository.get_memberships([collection_id])[collection_id]
+            if operation == 'add':
+                ids = list(dict.fromkeys(current + clip_ids))
+            elif operation == 'remove':
+                removed = set(clip_ids)
+                ids = [cid for cid in current if cid not in removed]
+            elif operation == 'reorder':
+                if len(clip_ids) != len(current) or set(clip_ids) != set(current):
+                    raise ValueError('clip_ids must be a full permutation of existing members (no missing, extra or duplicate IDs)')
+                ids = clip_ids
+            elif operation == 'reconcile':
+                # Preserve table order, then append mirror-only members in mirror order.
+                ids = list(dict.fromkeys(current + (collection.collection_metadata or {}).get('clip_ids', [])))
+            else:
+                raise ValueError('Unknown membership operation')
+            self.repository.replace_members(collection, ids)
+            self.db.commit()
+            return collection
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def reconcile(self, collection_id: str) -> Optional[Collection]:
+        return self.change_members(collection_id, [], 'reconcile')
+
+    def to_response(self, collection: Collection, clip_ids=None, stats=None) -> CollectionResponse:
+        if clip_ids is None:
+            clip_ids = self.repository.get_memberships([collection.id])[collection.id]
+        if stats is None:
+            stats = self.repository.get_stats([collection.id])[collection.id]
+        return CollectionResponse(
+            id=collection.id, project_id=collection.project_id, name=collection.name,
+            description=collection.description, theme=collection.theme, status=collection.status,
+            tags=collection.tags or [], metadata={**(collection.collection_metadata or {}), 'clip_ids': clip_ids},
+            video_path=collection.export_path, thumbnail_path=collection.thumbnail_path,
+            created_at=collection.created_at, updated_at=collection.updated_at,
+            clip_ids=clip_ids, **stats
+        )
     
     def delete_collection_with_filesystem_update(self, collection_id: str) -> bool:
         """删除合集并更新文件系统的删除记录"""
@@ -70,6 +122,10 @@ class CollectionService(BaseService[Collection, CollectionCreate, CollectionUpda
             return False
         
         project_id = collection.project_id
+        deleted_ids = [collection_id]
+        original_id = (collection.collection_metadata or {}).get('original_id')
+        if original_id is not None:
+            deleted_ids.append(str(original_id))
         
         # 删除数据库记录
         success = self.delete(collection_id)
@@ -91,9 +147,9 @@ class CollectionService(BaseService[Collection, CollectionCreate, CollectionUpda
                 except Exception as e:
                     logger.warning(f"读取删除记录文件失败: {e}")
             
-            # 添加新的删除记录
-            if collection_id not in deleted_collections:
-                deleted_collections.append(collection_id)
+            # Record both the database ID and filesystem ID to prevent sync resurrection.
+            if any(cid not in deleted_collections for cid in deleted_ids):
+                deleted_collections = list(dict.fromkeys(deleted_collections + deleted_ids))
                 
                 # 保存更新后的删除记录
                 deleted_data = {
@@ -130,32 +186,11 @@ class CollectionService(BaseService[Collection, CollectionCreate, CollectionUpda
         
         items, pagination_response = self.get_paginated(pagination, filter_dict)
         
-        # Convert to response schemas
-        collection_responses = []
-        for collection in items:
-            # 获取clip_ids
-            clip_ids = []
-            metadata = getattr(collection, 'collection_metadata', {}) or {}
-            if metadata and 'clip_ids' in metadata:
-                # 直接使用metadata中的clip_ids，它们已经是UUID格式
-                clip_ids = metadata['clip_ids']
-            
-            collection_responses.append(CollectionResponse(
-                id=str(getattr(collection, 'id', '')),
-                project_id=str(getattr(collection, 'project_id', '')),
-                name=str(getattr(collection, 'name', '')),
-                description=str(getattr(collection, 'description', '')) if getattr(collection, 'description', None) else None,
-                theme=getattr(collection, 'theme', None),
-                status=getattr(collection, 'status', 'created').value if hasattr(getattr(collection, 'status', 'created'), 'value') else str(getattr(collection, 'status', 'created')),
-                tags=getattr(collection, 'tags', []) or [],
-                metadata=getattr(collection, 'collection_metadata', {}) or {},
-                video_path=getattr(collection, 'export_path', None),
-                thumbnail_path=getattr(collection, 'thumbnail_path', None),
-                created_at=getattr(collection, 'created_at', None),
-                updated_at=getattr(collection, 'updated_at', None),
-                total_clips=getattr(collection, 'clips_count', 0) or 0,
-                clip_ids=clip_ids
-            ))
+        ids = [collection.id for collection in items]
+        memberships = self.repository.get_memberships(ids)
+        stats = self.repository.get_stats(ids)
+        collection_responses = [self.to_response(collection, memberships[collection.id], stats[collection.id])
+                                for collection in items]
         
         return CollectionListResponse(
             items=collection_responses,
