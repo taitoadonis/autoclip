@@ -108,7 +108,7 @@ class CollectionRepository(BaseRepository[Collection]):
                                    avg_score=score, scored_clips=scored)
         return result
 
-    def replace_members(self, collection: Collection, clip_ids: List[str]) -> None:
+    def replace_members(self, collection: Collection, clip_ids: List[str], user_edit: bool = True) -> None:
         """Flush members, compatibility mirror and derived counters without committing."""
         ids = self.validate_clip_ids(collection.project_id, clip_ids)
         self.db.flush()
@@ -121,11 +121,32 @@ class CollectionRepository(BaseRepository[Collection]):
                 for index, cid in enumerate(ids)
             ])
         stats = self.get_stats([collection.id])[collection.id]
-        collection.collection_metadata = {**(collection.collection_metadata or {}), 'clip_ids': ids}
+        metadata = {**(collection.collection_metadata or {}), 'clip_ids': ids}
+        if user_edit:
+            # Explicit user membership wins over every later filesystem sync, including an empty membership.
+            metadata['membership_edited'] = True
+        collection.collection_metadata = metadata
         collection.clips_count = stats['total_clips']
         collection.total_duration = stats['total_duration_seconds']
         self.db.expire(collection, ['clips'])
         self.db.flush()
+
+    def remove_clips(self, clip_ids: List[str]) -> None:
+        """Repair affected collections before deleting clips, in the caller's transaction."""
+        removed = set(clip_ids)
+        projects = self.db.query(Clip.project_id).filter(Clip.id.in_(clip_ids)).distinct()
+        collection_ids = [cid for cid, in self.db.query(Collection.id).filter(
+            Collection.project_id.in_(projects)
+        ).order_by(Collection.id).all()]
+        for cid in collection_ids:
+            collection = self.get_for_update(cid)
+            if collection is None:
+                continue
+            current = self.get_memberships([cid])[cid]
+            mirror = (collection.collection_metadata or {}).get('clip_ids', [])
+            if removed.intersection(current + mirror):
+                self.replace_members(collection, [member for member in current if member not in removed],
+                                     user_edit=False)
     
     def get_by_project(self, project_id: str) -> List[Collection]:
         """

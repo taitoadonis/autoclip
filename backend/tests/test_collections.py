@@ -194,13 +194,13 @@ def test_reads_ignore_drift_and_reconcile_union(client, db):
     assert CollectionService(db).reconcile(cid).clip_ids == expected
 
 
-def test_reconcile_invalid_history_never_drops_silently(client, db):
+def test_reconcile_cross_project_history_never_drops_silently(client, db):
     cid = create(client, ['a'])
-    db.get(Collection, cid).collection_metadata = {'clip_ids': ['missing', 'b']}
+    db.get(Collection, cid).collection_metadata = {'clip_ids': ['foreign', 'b']}
     db.commit()
     response = client.post(f'/api/v1/collections/{cid}/reconcile')
     assert response.status_code == 400
-    assert db.get(Collection, cid).collection_metadata['clip_ids'] == ['missing', 'b']
+    assert db.get(Collection, cid).collection_metadata['clip_ids'] == ['foreign', 'b']
     assert CollectionRepository(db).get_memberships([cid])[cid] == ['a']
 
 
@@ -408,3 +408,248 @@ def test_concurrent_adds_do_not_lose_members(tmp_path):
         assert set(ids) == {'a', 'b'}
         invariant(session, cid, ids)
     engine.dispose()
+
+
+def test_delete_clip_maintains_all_collections(client, db, temp_project_dir):
+    first = create(client, ['a', 'b', 'c'])
+    second = create(client, ['c', 'a'])
+    db.get(Clip, 'a').clip_metadata = {'id': 1, 'original_id': 'original-a'}
+    db.commit()
+    assert client.delete('/api/v1/clips/a').status_code == 200
+    assert db.get(Clip, 'a') is None
+    invariant(db, first, ['b', 'c'])
+    invariant(db, second, ['c'])
+    assert client.get(f'/api/v1/collections/{first}/stats').json()['total_duration_seconds'] == 50
+    for cid in [first, second]:
+        assert client.post(f'/api/v1/collections/{cid}/reconcile').status_code == 200
+    deleted = json.loads((temp_project_dir / 'deleted_clips.json').read_text())['deleted_clip_ids']
+    assert set(deleted) == {'a', '1', 'original-a'}
+    assert client.delete('/api/v1/clips/a').status_code == 404
+
+
+def test_delete_clip_failure_rolls_back_membership(client, db, temp_project_dir, monkeypatch):
+    cid = create(client, ['a', 'b'])
+    writer = CollectionRepository.replace_members
+    def fail(repo, collection, ids, **kwargs):
+        writer(repo, collection, ids, **kwargs)
+        raise RuntimeError('forced deletion failure')
+    monkeypatch.setattr(CollectionRepository, 'replace_members', fail)
+    assert client.delete('/api/v1/clips/a').status_code == 400
+    assert db.get(Clip, 'a') is not None
+    invariant(db, cid, ['a', 'b'])
+    assert not (temp_project_dir / 'deleted_clips.json').exists()
+
+
+def test_reconcile_prunes_deleted_clip_from_legacy_mirror(client, db):
+    cid = create(client, ['a', 'b'])
+    db.delete(db.get(Clip, 'a'))  # Simulate deletion by the old cascade-only path.
+    db.commit()
+    assert db.get(Collection, cid).collection_metadata['clip_ids'] == ['a', 'b']
+    for _ in range(2):
+        response = client.post(f'/api/v1/collections/{cid}/reconcile')
+        assert response.status_code == 200, response.text
+        invariant(db, cid, ['b'])
+
+
+@pytest.mark.parametrize('entry', ['_sync_collections_from_filesystem', '_sync_collections'])
+@pytest.mark.parametrize('edit', ['remove', 'empty', 'update', 'reorder', 'rename'])
+def test_sync_preserves_user_membership(client, db, temp_project_dir, entry, edit):
+    from backend.services.data_sync_service import DataSyncService
+    for index, clip_id in enumerate(['a', 'b', 'c']):
+        db.get(Clip, clip_id).clip_metadata = {'id': index + 1, 'original_id': index + 1}
+    db.commit()
+    data = [{'id': 'original', 'collection_title': 'Synced', 'clip_ids': [1, 2]}]
+    for filename in ['collections_metadata.json', 'step5_collections.json']:
+        (temp_project_dir / filename).write_text(json.dumps(data))
+    sync = DataSyncService(db)
+    assert getattr(sync, entry)('p', temp_project_dir) == 1
+    cid = db.query(Collection).filter_by(name='Synced').one().id
+    if edit in ['remove', 'empty']:
+        removed = ['a'] if edit == 'remove' else ['a', 'b']
+        response = client.request('DELETE', f'/api/v1/collections/{cid}/clips', json={'clip_ids': removed})
+        expected = ['b'] if edit == 'remove' else []
+    elif edit == 'update':
+        response = client.put(f'/api/v1/collections/{cid}', json={'clip_ids': ['b']})
+        expected = ['b']
+    elif edit == 'rename':
+        response = client.put(f'/api/v1/collections/{cid}', json={'name': 'User title'})
+        expected = ['a', 'b']
+    else:
+        response = client.patch(f'/api/v1/collections/{cid}/reorder', json=['b', 'a'])
+        expected = ['b', 'a']
+    assert response.status_code == 200
+    # Even a new pipeline member must not overwrite an explicitly edited membership.
+    data[0]['clip_ids'] = [1, 2, 3]
+    for filename in ['collections_metadata.json', 'step5_collections.json']:
+        (temp_project_dir / filename).write_text(json.dumps(data))
+    for _ in range(2):
+        getattr(sync, entry)('p', temp_project_dir)
+        invariant(db, cid, expected)
+    assert db.query(Collection).count() == 1
+    if edit == 'rename':
+        assert db.get(Collection, cid).name == 'User title'
+    if entry.endswith('filesystem'):
+        assert db.get(Collection, cid).export_path
+
+
+@pytest.mark.parametrize('entry', ['_sync_collections_from_filesystem', '_sync_collections'])
+def test_deleted_collection_skipped_by_both_sync_entries(client, db, temp_project_dir, entry):
+    from backend.services.data_sync_service import DataSyncService
+    data = [{'id': 7, 'collection_title': 'Synced', 'clip_ids': ['a']}]
+    for filename in ['collections_metadata.json', 'step5_collections.json']:
+        (temp_project_dir / filename).write_text(json.dumps(data))
+    sync = DataSyncService(db)
+    assert getattr(sync, entry)('p', temp_project_dir) == 1
+    cid = db.query(Collection).filter_by(name='Synced').one().id
+    assert client.delete(f'/api/v1/collections/{cid}').status_code == 200
+    deleted = json.loads((temp_project_dir / 'deleted_collections.json').read_text())['deleted_collection_ids']
+    assert {cid, '7'} <= set(deleted)
+    for other_entry in ['_sync_collections_from_filesystem', '_sync_collections']:
+        assert getattr(sync, other_entry)('p', temp_project_dir) == 0
+    assert db.query(Collection).count() == 0
+
+
+@pytest.mark.parametrize('entry, filename', [('_sync_clips_from_filesystem', 'clips_metadata.json'),
+                                            ('_sync_clips', 'step4_titles.json')])
+def test_deleted_clip_skipped_by_both_sync_entries(client, db, temp_project_dir, entry, filename):
+    from backend.services.data_sync_service import DataSyncService
+    db.get(Clip, 'a').clip_metadata = {'id': 1, 'original_id': 1}
+    db.commit()
+    assert client.delete('/api/v1/clips/a').status_code == 200
+    # Changed title must not bypass the original-ID deletion record.
+    (temp_project_dir / filename).write_text(json.dumps([
+        {'id': 1, 'generated_title': 'renamed deleted', 'start_time': '00:00:00', 'end_time': '00:00:10'},
+        {'id': 9, 'generated_title': 'new clip', 'start_time': '00:00:10', 'end_time': '00:00:20'}]))
+    assert getattr(DataSyncService(db), entry)('p', temp_project_dir) == 1
+    assert db.query(Clip).filter_by(title='renamed deleted').count() == 0
+    assert db.query(Clip).filter_by(title='new clip').count() == 1
+
+
+def test_cleanup_duplicates_maintains_membership(client, db, temp_project_dir, monkeypatch):
+    from backend.core import config
+    monkeypatch.setattr(config, 'get_data_directory', lambda: temp_project_dir)
+    source_dir = temp_project_dir / 'projects' / 'p' / 'metadata'
+    source_dir.mkdir(parents=True)
+    (source_dir / 'clips_metadata.json').write_text(json.dumps([{'id': 2}, {'id': 3}, {'id': 4}]))
+    for index, clip_id in enumerate(['a', 'b', 'c', 'd']):
+        db.get(Clip, clip_id).clip_metadata = {'id': index + 1}
+    db.commit()
+    cid = create(client, ['a', 'b', 'c'])
+    response = client.post('/api/v1/clips/cleanup-duplicates', params={'project_id': 'p'})
+    assert response.status_code == 200, response.text
+    assert response.json()['deleted_count'] == 1
+    assert response.json()['kept_count'] == 3
+    invariant(db, cid, ['b', 'c'])
+    assert not (temp_project_dir / 'deleted_clips.json').exists()  # Maintenance is not a user tombstone.
+
+
+def test_sync_extends_only_unedited_imports(db, temp_project_dir, monkeypatch):
+    from backend.core import path_utils
+    from backend.services.data_sync_service import DataSyncService
+    monkeypatch.setattr(path_utils, 'get_project_directory', lambda _: temp_project_dir)
+    for index, clip_id in enumerate(['a', 'b', 'c']):
+        db.get(Clip, clip_id).clip_metadata = {'id': index + 1}
+    db.commit()
+    source = temp_project_dir / 'collections_metadata.json'
+    data = [{'id': 'original', 'collection_title': 'Synced', 'clip_ids': [1]}]
+    source.write_text(json.dumps(data))
+    sync = DataSyncService(db)
+    assert sync._sync_collections_from_filesystem('p', temp_project_dir) == 1
+    collection = db.query(Collection).one()
+    service = CollectionService(db)
+    service.change_members(collection.id, [], 'add')
+    service.change_members(collection.id, ['missing'], 'remove')
+    service.reconcile(collection.id)
+    assert not collection.collection_metadata.get('membership_edited')
+    data[0]['clip_ids'] = [1, 2]
+    source.write_text(json.dumps(data))
+    assert sync._sync_collections_from_filesystem('p', temp_project_dir) == 1
+    invariant(db, collection.id, ['a', 'b'])
+    assert not collection.collection_metadata.get('membership_edited')
+    # Simulate a persisted removal made by the reviewed pre-marker commit.
+    CollectionRepository(db).replace_members(collection, ['b'], user_edit=False)
+    db.commit()
+    data[0]['clip_ids'] = [1, 2, 3]
+    source.write_text(json.dumps(data))
+    assert sync._sync_collections_from_filesystem('p', temp_project_dir) == 1
+    invariant(db, collection.id, ['b'])
+    assert collection.collection_metadata['membership_edited'] is True
+
+
+def test_resync_remaps_members_atomically_without_reviving_removals(client, db, temp_project_dir, monkeypatch):
+    from backend.core import config
+    from backend.services.data_sync_service import DataSyncService
+    monkeypatch.setattr(config, 'get_data_directory', lambda: temp_project_dir)
+    source_dir = temp_project_dir / 'projects' / 'p'
+    source_dir.mkdir(parents=True)
+    source = [{'id': index + 1, 'generated_title': clip_id, 'start_time': '00:00:00', 'end_time': '00:00:10'}
+              for index, clip_id in enumerate(['a', 'b', 'c', 'd', 'new'])]
+    for index, clip_id in enumerate(['a', 'b', 'c', 'd']):
+        db.get(Clip, clip_id).clip_metadata = {'id': index + 1}
+    db.commit()
+    (source_dir / 'clips_metadata.json').write_text(json.dumps(source))
+    cid = create(client, ['c', 'a', 'b'])
+    assert client.request('DELETE', f'/api/v1/collections/{cid}/clips', json={'clip_ids': ['a']}).status_code == 200
+    export = temp_project_dir / 'export.mp4'
+    export.write_bytes(b'export')
+    db.get(Collection, cid).export_path = str(export)
+    db.commit()
+    response = client.post('/api/v1/clips/resync-project', params={'project_id': 'p'})
+    assert response.status_code == 200, response.text
+    assert response.json()['deleted_count'] == 4
+    assert response.json()['synced_count'] == 5
+    new_ids = {clip.title: clip.id for clip in db.query(Clip).filter_by(project_id='p')}
+    assert set(new_ids.values()).isdisjoint({'a', 'b', 'c', 'd'})
+    invariant(db, cid, [new_ids['c'], new_ids['b']])
+    assert client.get(f'/api/v1/files/collections/{cid}/download').content == b'export'
+    assert not (temp_project_dir / 'deleted_clips.json').exists()
+    data = [{'id': 'original', 'collection_title': 'Collection', 'clip_ids': [1, 2, 3, 4, 5]}]
+    for filename in ['collections_metadata.json', 'step5_collections.json']:
+        (temp_project_dir / filename).write_text(json.dumps(data))
+    sync = DataSyncService(db)
+    for entry in ['_sync_collections_from_filesystem', '_sync_collections']:
+        getattr(sync, entry)('p', temp_project_dir)
+        invariant(db, cid, [new_ids['c'], new_ids['b']])
+    assert db.query(Collection).count() == 1
+
+
+def test_resync_failure_rolls_back_clips_and_collections(client, db, monkeypatch):
+    from backend.services.data_sync_service import DataSyncService
+    cid = create(client, ['a', 'b'])
+    def fail(*args, **kwargs):
+        assert kwargs['auto_commit'] is False
+        raise RuntimeError('forced sync failure')
+    monkeypatch.setattr(DataSyncService, '_sync_clips_from_filesystem', fail)
+    response = client.post('/api/v1/clips/resync-project', params={'project_id': 'p'})
+    assert response.status_code == 500
+    assert db.query(Clip).filter_by(project_id='p').count() == 4
+    invariant(db, cid, ['a', 'b'])
+
+
+@pytest.mark.parametrize('existing_record', [False, True])
+def test_delete_commit_failure_restores_tombstones(client, db, temp_project_dir, monkeypatch, existing_record):
+    cid = create(client, ['a', 'b'])
+    record = temp_project_dir / 'deleted_clips.json'
+    if existing_record:
+        record.write_text(json.dumps({'deleted_clip_ids': ['older']}))
+    previous = record.read_text() if existing_record else None
+    def fail():
+        raise RuntimeError('forced commit failure')
+    monkeypatch.setattr(db, 'commit', fail)
+    assert client.delete('/api/v1/clips/a').status_code == 400
+    invariant(db, cid, ['a', 'b'])
+    assert db.get(Clip, 'a') is not None
+    assert (record.read_text() if record.exists() else None) == previous
+
+
+def test_bulk_clip_delete_preserves_repository_transaction_contract(client, db):
+    from backend.repositories.clip_repository import ClipRepository
+    cid = create(client, ['c', 'a', 'b'])
+    repo = ClipRepository(db)
+    assert repo.bulk_delete(['a', 'c', 'a', 'missing'], auto_commit=False) == 2
+    invariant(db, cid, ['b'])
+    db.rollback()
+    invariant(db, cid, ['c', 'a', 'b'])
+    assert repo.bulk_delete(['a', 'c', 'a', 'missing']) == 2
+    invariant(db, cid, ['b'])
+    assert repo.delete('missing') is False

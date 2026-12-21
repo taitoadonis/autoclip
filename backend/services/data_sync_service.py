@@ -21,6 +21,29 @@ class DataSyncService:
     
     def __init__(self, db: Session):
         self.db = db
+
+    def _read_deleted_ids(self, project_dir: Path, kind: str) -> set:
+        # All sync entrances share tombstones; malformed records fail closed instead of resurrecting data.
+        record = project_dir / f'deleted_{kind}s.json'
+        if not record.exists():
+            return set()
+        with record.open(encoding='utf-8') as source:
+            return {str(value) for value in json.load(source).get(f'deleted_{kind}_ids', [])}
+
+    def _is_deleted(self, data: dict, deleted_ids: set) -> bool:
+        return any(str(data[key]) in deleted_ids for key in ['id', 'original_id', 'clip_id', 'collection_id']
+                   if data.get(key) is not None)
+
+    def _get_sync_collection(self, project_id: str, data: dict) -> Optional[Collection]:
+        from ..repositories.collection_repository import CollectionRepository
+        original_id = data.get('id')
+        candidates = self.db.query(Collection).filter(Collection.project_id == project_id).all()
+        collection = next((item for item in candidates if original_id is not None and (
+            item.id == str(original_id) or
+            str((item.collection_metadata or {}).get('original_id')) == str(original_id))), None)
+        if collection is None:
+            collection = next((item for item in candidates if item.name == data.get('collection_title', '')), None)
+        return CollectionRepository(self.db).get_for_update(collection.id) if collection else None
     
     def sync_all_projects_from_filesystem(self, data_dir: Path) -> Dict[str, Any]:
         """从文件系统同步所有项目到数据库"""
@@ -143,9 +166,10 @@ class DataSyncService:
         
         return None
     
-    def _sync_clips_from_filesystem(self, project_id: str, project_dir: Path) -> int:
+    def _sync_clips_from_filesystem(self, project_id: str, project_dir: Path, auto_commit: bool = True) -> int:
         """从文件系统同步切片数据"""
         try:
+            deleted_clips = self._read_deleted_ids(project_dir, 'clip')
             # 查找切片数据文件
             clips_files = [
                 project_dir / "step6_video" / "clips_metadata.json",  # 最完整的数据源
@@ -185,6 +209,8 @@ class DataSyncService:
             updated_count = 0
             for clip_data in clips_data:
                 try:
+                    if self._is_deleted(clip_data, deleted_clips):
+                        continue
                     # 检查切片是否已存在
                     existing_clip = self.db.query(Clip).filter(
                         Clip.project_id == project_id,
@@ -294,12 +320,17 @@ class DataSyncService:
                     logger.error(f"同步切片失败: {e}")
                     continue
             
-            self.db.commit()
+            if auto_commit:
+                self.db.commit()
+            else:
+                self.db.flush()
             logger.info(f"项目 {project_id} 同步了 {synced_count} 个切片，更新了 {updated_count} 个切片")
             return synced_count
             
         except Exception as e:
             logger.error(f"同步切片数据失败: {str(e)}")
+            if not auto_commit:
+                raise
             return 0
     
     def _sync_collections_from_filesystem(self, project_id: str, project_dir: Path) -> int:
@@ -342,16 +373,8 @@ class DataSyncService:
                 logger.warning(f"项目 {project_id} 合集数据格式不正确")
                 return 0
             
-            # 读取删除记录文件
-            deleted_collections_file = project_dir / "deleted_collections.json"
-            deleted_collections = set()
-            if deleted_collections_file.exists():
-                try:
-                    with open(deleted_collections_file, 'r', encoding='utf-8') as f:
-                        deleted_data = json.load(f)
-                        deleted_collections = set(deleted_data.get('deleted_collection_ids', []))
-                except Exception as e:
-                    logger.warning(f"读取删除记录失败: {e}")
+            deleted_collections = self._read_deleted_ids(project_dir, 'collection')
+            deleted_clips = self._read_deleted_ids(project_dir, 'clip')
             
             synced_count = 0
             for collection_data in collections_data:
@@ -359,16 +382,15 @@ class DataSyncService:
                     collection_id = collection_data.get("id", "")
                     collection_title = collection_data.get("collection_title", "")
                     
-                    # 检查是否已被删除
-                    if collection_id in deleted_collections:
+                    if self._is_deleted(collection_data, deleted_collections):
                         logger.info(f"合集 {collection_id} 已被删除，跳过同步")
                         continue
                     
-                    # 检查合集是否已存在
-                    existing_collection = self.db.query(Collection).filter(
-                        Collection.project_id == project_id,
-                        Collection.name == collection_title
-                    ).first()
+                    existing_collection = self._get_sync_collection(project_id, collection_data)
+                    if existing_collection and existing_collection.id in deleted_collections:
+                        continue
+                    previous_import = (existing_collection.collection_metadata or {}).get(
+                        'original_clip_ids', []) if existing_collection else []
                     
                     if existing_collection:
                         # 合集已存在，检查是否需要建立关联关系
@@ -424,10 +446,13 @@ class DataSyncService:
                     clips = self.db.query(Clip).filter(Clip.project_id == project_id).all()
                     clip_id_mapping = {}
                     for clip in clips:
-                        # 从clip_metadata中获取原始ID
-                        if clip.clip_metadata and 'id' in clip.clip_metadata:
-                            original_id = str(clip.clip_metadata['id'])
-                            clip_id_mapping[original_id] = clip.id
+                        metadata = clip.clip_metadata or {}
+                        if clip.id in deleted_clips or self._is_deleted(metadata, deleted_clips):
+                            continue
+                        clip_id_mapping[clip.id] = clip.id
+                        for key in ['id', 'original_id', 'clip_id']:
+                            if metadata.get(key) is not None:
+                                clip_id_mapping[str(metadata[key])] = clip.id
                     
                     # 转换clip_ids
                     for original_id in original_clip_ids:
@@ -463,24 +488,28 @@ class DataSyncService:
                         logger.info(f"创建新合集: {collection.id}")
                     else:
                         # 更新现有合集的元数据
-                        if not collection.collection_metadata:
-                            collection.collection_metadata = {}
-                        collection.collection_metadata.update({
-                            'clip_ids': uuid_clip_ids,
+                        collection.collection_metadata = {
+                            **(collection.collection_metadata or {}),
                             'original_clip_ids': original_clip_ids,
                             'collection_type': 'ai_recommended',
                             'original_id': collection_id
-                        })
+                        }
                         collection.video_path = video_path
                         collection.export_path = video_path  # 设置export_path
                         logger.info(f"更新现有合集: {collection.id}")
                     
-                    # Sync uses the same writer and preserves existing members.
                     from ..repositories.collection_repository import CollectionRepository
                     collection_repo = CollectionRepository(self.db)
                     self.db.flush()
                     existing_ids = collection_repo.get_memberships([collection.id])[collection.id]
-                    collection_repo.replace_members(collection, list(dict.fromkeys(existing_ids + uuid_clip_ids)))
+                    # A missing prior imported member also identifies removals persisted before the edit marker existed.
+                    prior_ids = {clip_id_mapping[str(cid)] for cid in previous_import if str(cid) in clip_id_mapping}
+                    if prior_ids.difference(existing_ids):
+                        collection.collection_metadata = {**collection.collection_metadata, 'membership_edited': True}
+                    # Sync may fill unedited imports, but must never undo persisted user membership/order.
+                    ids = existing_ids if (collection.collection_metadata or {}).get('membership_edited') else list(
+                        dict.fromkeys(existing_ids + uuid_clip_ids))
+                    collection_repo.replace_members(collection, ids, user_edit=False)
                     
                     synced_count += 1
                     
@@ -532,9 +561,12 @@ class DataSyncService:
         try:
             with open(clips_file, 'r', encoding='utf-8') as f:
                 clips_data = json.load(f)
+            deleted_clips = self._read_deleted_ids(project_dir, 'clip')
             
             clips_count = 0
             for clip_data in clips_data:
+                if self._is_deleted(clip_data, deleted_clips):
+                    continue
                 # 检查是否已存在
                 existing_clip = self.db.query(Clip).filter(
                     Clip.project_id == project_id,
@@ -594,15 +626,14 @@ class DataSyncService:
             
             with open(collections_file, 'r', encoding='utf-8') as f:
                 collections_data = json.load(f)
+            deleted_collections = self._read_deleted_ids(project_dir, 'collection')
+            deleted_clips = self._read_deleted_ids(project_dir, 'clip')
             
             collections_count = 0
             for collection_data in collections_data:
-                # 检查是否已存在
-                existing_collection = self.db.query(Collection).filter(
-                    Collection.project_id == project_id,
-                    Collection.name == collection_data.get("collection_title")
-                ).first()
-                
+                if self._is_deleted(collection_data, deleted_collections):
+                    continue
+                existing_collection = self._get_sync_collection(project_id, collection_data)
                 if existing_collection:
                     logger.info(f"Collection已存在，跳过: {collection_data.get('collection_title')}")
                     continue
@@ -633,14 +664,17 @@ class DataSyncService:
                 self.db.flush()
                 from ..repositories.collection_repository import CollectionRepository
                 clips = self.db.query(Clip).filter(Clip.project_id == project_id).all()
-                mapping = {str(clip.id): clip.id for clip in clips}
+                mapping = {}
                 for clip in clips:
                     metadata = clip.clip_metadata or {}
+                    if clip.id in deleted_clips or self._is_deleted(metadata, deleted_clips):
+                        continue
+                    mapping[clip.id] = clip.id
                     original_id = metadata.get('original_id', metadata.get('id'))
                     if original_id is not None:
                         mapping[str(original_id)] = clip.id
                 ids = [mapping[str(cid)] for cid in collection_data.get('clip_ids', []) if str(cid) in mapping]
-                CollectionRepository(self.db).replace_members(collection, ids)
+                CollectionRepository(self.db).replace_members(collection, ids, user_edit=False)
                 collections_count += 1
                 logger.info(f"创建collection: {collection.name}")
             

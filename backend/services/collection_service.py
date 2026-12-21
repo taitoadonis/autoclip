@@ -78,11 +78,14 @@ class CollectionService(BaseService[Collection, CollectionCreate, CollectionUpda
                     raise ValueError('clip_ids must be a full permutation of existing members (no missing, extra or duplicate IDs)')
                 ids = clip_ids
             elif operation == 'reconcile':
-                # Preserve table order, then append mirror-only members in mirror order.
+                # Preserve surviving members; legacy cascade deletions may leave missing IDs in the mirror.
+                from backend.models.clip import Clip
                 ids = list(dict.fromkeys(current + (collection.collection_metadata or {}).get('clip_ids', [])))
+                existing = {cid for cid, in self.db.query(Clip.id).filter(Clip.id.in_(ids)).all()}
+                ids = [cid for cid in ids if cid in existing]
             else:
                 raise ValueError('Unknown membership operation')
-            self.repository.replace_members(collection, ids)
+            self.repository.replace_members(collection, ids, user_edit=operation != 'reconcile' and ids != current)
             self.db.commit()
             return collection
         except Exception:
