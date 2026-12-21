@@ -3,6 +3,7 @@ import { Card, Button, Tooltip, message } from 'antd'
 import { PlayCircleOutlined, EditOutlined, DownloadOutlined } from '@ant-design/icons'
 import { Collection, Clip } from '../store/useProjectStore'
 import EditableCollectionTitle from './EditableCollectionTitle'
+import CollectionStats from './CollectionStats'
 import './CollectionCard.css'
 
 interface CollectionCardProps {
@@ -16,23 +17,11 @@ interface CollectionCardProps {
 
 const CollectionCard: React.FC<CollectionCardProps> = ({ 
   collection, 
-  clips,
   onView,
   onGenerateVideo,
   onUpdate
 }) => {
-  // 按照collection.clip_ids的顺序排列clips
-  const safeClips = Array.isArray(clips) ? clips : []
-  const safeClipIds = Array.isArray(collection.clip_ids) ? collection.clip_ids : []
-  const collectionClips = safeClipIds.map(clipId => safeClips.find(clip => clip.id === clipId)).filter(Boolean) as Clip[]
-  
-  const totalDuration = collectionClips.reduce((total, clip) => {
-    const start = clip.start_time.split(':')
-    const end = clip.end_time.split(':')
-    const startSeconds = parseInt(start[0]) * 3600 + parseInt(start[1]) * 60 + parseFloat(start[2].replace(',', '.'))
-    const endSeconds = parseInt(end[0]) * 3600 + parseInt(end[1]) * 60 + parseFloat(end[2].replace(',', '.'))
-    return total + (endSeconds - startSeconds)
-  }, 0)
+  const totalDuration = collection.total_duration_seconds
 
   const formatDuration = (seconds: number) => {
     const mins = Math.floor(seconds / 60)
@@ -148,7 +137,7 @@ const CollectionCard: React.FC<CollectionCardProps> = ({
               gap: '4px'
             }}
           >
-            {collectionClips.length} 个片段
+            {collection.total_clips ?? collection.clip_ids.length} 个片段
           </div>
           
           {/* 右下角总时长 */}
@@ -168,7 +157,7 @@ const CollectionCard: React.FC<CollectionCardProps> = ({
               gap: '4px'
             }}
           >
-            {formatDuration(totalDuration)}
+            {totalDuration == null ? '—' : formatDuration(totalDuration)}
           </div>
         </div>
       }
@@ -252,6 +241,7 @@ const CollectionCard: React.FC<CollectionCardProps> = ({
           </div>
         </div>
         
+        <CollectionStats collection={collection} />
         {/* 操作按钮 - 固定在底部 */}
         <div style={{ 
           display: 'flex', 

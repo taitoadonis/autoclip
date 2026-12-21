@@ -127,14 +127,12 @@ const ProjectDetailPage: React.FC = () => {
   const handleCreateCollection = async (title: string, summary: string, clipIds: string[]) => {
     if (!id) return
     try {
-      await addCollection(id, {
-        id: `collection_${Date.now()}`,
+      const collection = await projectApi.createCollection(id, {
         collection_title: title,
         collection_summary: summary,
-        clip_ids: clipIds,
-        collection_type: 'manual',
-        created_at: new Date().toISOString()
+        clip_ids: clipIds
       })
+      addCollection(id, collection)
       setShowCreateCollection(false)
       message.success('合集创建成功')
     } catch (error) {
@@ -156,6 +154,7 @@ const ProjectDetailPage: React.FC = () => {
     } catch (error) {
       console.error('Failed to remove clip from collection:', error)
       message.error('移除切片失败')
+      throw error
     }
   }
 
@@ -180,6 +179,7 @@ const ProjectDetailPage: React.FC = () => {
     } catch (error) {
       console.error('Failed to reorder collection clips:', error)
       message.error('更新合集顺序失败')
+      throw error
     }
   }
 
@@ -191,6 +191,7 @@ const ProjectDetailPage: React.FC = () => {
     } catch (error) {
       console.error('Failed to add clip to collection:', error)
       message.error('添加切片失败')
+      throw error
     }
   }
 

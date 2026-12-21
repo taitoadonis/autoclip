@@ -215,6 +215,27 @@ export const settingsApi = {
   }
 }
 
+// Collection responses keep the frontend title/summary names.
+export const mapCollection = (collection: any): Collection => {
+  if (!collection?.id || !Array.isArray(collection.clip_ids)) {
+    throw new Error('Invalid collection response')
+  }
+  return {
+    id: collection.id,
+    collection_title: collection.name ?? collection.collection_title ?? '',
+    collection_summary: collection.description ?? collection.collection_summary ?? '',
+    clip_ids: collection.clip_ids,
+    collection_type: collection.metadata?.collection_type ?? collection.collection_type ?? 'ai_recommended',
+    created_at: collection.created_at,
+    project_id: collection.project_id,
+    thumbnail_path: collection.thumbnail_path,
+    total_clips: collection.total_clips,
+    total_duration_seconds: collection.total_duration_seconds,
+    avg_score: collection.avg_score,
+    scored_clips: collection.scored_clips
+  }
+}
+
 // 项目相关API
 export const projectApi = {
   // 获取视频分类配置
@@ -334,16 +355,7 @@ export const projectApi = {
       const collections = (response as any).items || response || []
       
       // 转换后端数据格式为前端期望的格式
-      return collections.map((collection: any) => ({
-        id: collection.id,
-        collection_title: collection.name || collection.collection_title || '',
-        collection_summary: collection.description || collection.collection_summary || '',
-        clip_ids: collection.clip_ids || collection.metadata?.clip_ids || [],
-        collection_type: collection.collection_type || 'ai_recommended',
-        created_at: collection.created_at,
-        project_id: collection.project_id,
-        thumbnail_path: collection.thumbnail_path
-      }))
+      return collections.map(mapCollection)
     } catch (error) {
       console.error('Failed to get collections:', error)
       return []
@@ -371,24 +383,40 @@ export const projectApi = {
   },
 
   // 创建合集
-  createCollection: (projectId: string, collectionData: { collection_title: string, collection_summary: string, clip_ids: string[] }): Promise<Collection> => {
-    return api.post(`/collections/`, {
+  createCollection: async (projectId: string, collectionData: { collection_title: string, collection_summary: string, clip_ids: string[] }): Promise<Collection> => {
+    const response = await api.post(`/collections/`, {
       project_id: projectId,
       name: collectionData.collection_title,
       description: collectionData.collection_summary,
       clip_ids: collectionData.clip_ids,
-      collection_type: 'manual'
+      metadata: { collection_type: 'manual' }
     })
+    return mapCollection(response)
   },
 
   // 更新合集信息
-  updateCollection: (_projectId: string, collectionId: string, updates: Partial<Collection>): Promise<Collection> => {
-    return api.put(`/collections/${collectionId}`, updates)
+  updateCollection: async (_projectId: string, collectionId: string, updates: Partial<Collection>): Promise<Collection> => {
+    const { collection_title, collection_summary, ...rest } = updates
+    return mapCollection(await api.put(`/collections/${collectionId}`, {
+      ...rest, name: collection_title, description: collection_summary
+    }))
+  },
+
+  addCollectionClips: async (_projectId: string, collectionId: string, clipIds: string[]): Promise<Collection> => {
+    return mapCollection(await api.post(`/collections/${collectionId}/clips`, { clip_ids: clipIds }))
+  },
+
+  removeCollectionClips: async (_projectId: string, collectionId: string, clipIds: string[]): Promise<Collection> => {
+    return mapCollection(await api.delete(`/collections/${collectionId}/clips`, { data: { clip_ids: clipIds } }))
   },
 
   // 重新排序合集切片
-  reorderCollectionClips: (projectId: string, collectionId: string, clipIds: string[]): Promise<Collection> => {
-    return api.patch(`/projects/${projectId}/collections/${collectionId}/reorder`, clipIds)
+  reorderCollectionClips: async (_projectId: string, collectionId: string, clipIds: string[]): Promise<Collection> => {
+    const collection = mapCollection(await api.patch(`/collections/${collectionId}/reorder`, clipIds))
+    if (JSON.stringify(collection.clip_ids) !== JSON.stringify(clipIds)) {
+      throw new Error('Invalid collection order returned by server')
+    }
+    return collection
   },
 
   // 删除合集

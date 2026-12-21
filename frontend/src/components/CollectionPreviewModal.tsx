@@ -6,6 +6,7 @@ import { DragDropContext, Droppable, Draggable, DropResult } from 'react-beautif
 import { Collection, Clip, useProjectStore } from '../store/useProjectStore'
 import { projectApi } from '../services/api'
 import AddClipToCollectionModal from './AddClipToCollectionModal'
+import CollectionStats from './CollectionStats'
 import { useCollectionVideoDownload } from '../hooks/useCollectionVideoDownload'
 import UploadModal from './UploadModal'
 import EditableTitle from './EditableTitle'
@@ -206,6 +207,7 @@ const CollectionPreviewModal: React.FC<CollectionPreviewModalProps> = ({
       console.error('Failed to add clips:', error)
       hideLoading()
       message.error('添加切片失败')
+      throw error
     } finally {
       setIsUpdating(false)
     }
@@ -246,9 +248,7 @@ const CollectionPreviewModal: React.FC<CollectionPreviewModalProps> = ({
             <Title level={4} style={{ margin: 0, color: 'var(--ac-ink)', display: 'inline-block', marginRight: '12px' }}>
               {latestCollection.collection_title}
             </Title>
-            <Text style={{ color: 'var(--ac-sub)', fontSize: '13px' }}>
-              ({collectionClips.length} 个切片)
-            </Text>
+            <CollectionStats collection={latestCollection} />
           </div>
           <div className="header-right">
             <Space>
