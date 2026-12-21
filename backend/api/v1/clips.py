@@ -58,7 +58,7 @@ async def update_clip_title(
             clip_metadata=getattr(clip, 'clip_metadata', {}) or {},
             created_at=getattr(clip, 'created_at', None),
             updated_at=getattr(clip, 'updated_at', None),
-            collection_ids=[]
+            collection_ids=clip.collection_ids
         )
         
     except HTTPException:
@@ -158,7 +158,7 @@ async def create_clip(
             clip_metadata=getattr(clip, 'clip_metadata', {}) or {},
             created_at=getattr(clip, 'created_at', None) if isinstance(getattr(clip, 'created_at', None), (type(None), __import__('datetime').datetime)) else None,
             updated_at=getattr(clip, 'updated_at', None) if isinstance(getattr(clip, 'updated_at', None), (type(None), __import__('datetime').datetime)) else None,
-            collection_ids=[]
+            collection_ids=clip.collection_ids
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -292,7 +292,7 @@ async def cleanup_duplicate_clips(
             else:
                 # 这个切片是重复的或无效的，删除
                 logger.info(f"删除重复切片: {db_clip.title} (DB ID: {db_clip.id})")
-                db.delete(db_clip)
+                ClipService(db).repository.delete(db_clip.id, auto_commit=False)
                 deleted_count += 1
         
         db.commit()
@@ -323,8 +323,6 @@ async def resync_project_clips(
     """重新同步项目的切片数据"""
     try:
         from ...models.project import Project
-        from ...services.data_sync_service import DataSyncService
-        from pathlib import Path
         from ...core.config import get_data_directory
         
         # 获取项目
@@ -332,20 +330,11 @@ async def resync_project_clips(
         if not project:
             raise HTTPException(status_code=404, detail="项目不存在")
         
-        # 删除现有的切片数据
-        existing_clips = db.query(Clip).filter(Clip.project_id == project_id).all()
-        deleted_count = len(existing_clips)
-        for clip in existing_clips:
-            db.delete(clip)
-        db.commit()
-        logger.info(f"删除了 {deleted_count} 个现有切片")
-        
-        # 重新同步数据
+        # 重新同步数据；删除、重建和合集成员重映射由服务在同一事务中完成。
         data_dir = get_data_directory()
         project_dir = data_dir / "projects" / project_id
-        
-        sync_service = DataSyncService(db)
-        synced_count = sync_service._sync_clips_from_filesystem(project_id, project_dir)
+        deleted_count, synced_count = ClipService(db).resync_project(project_id, project_dir)
+        logger.info(f"删除了 {deleted_count} 个现有切片")
         
         return {
             "project_id": project_id,

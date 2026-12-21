@@ -27,6 +27,7 @@ class CollectionCreate(BaseSchema):
     theme: Optional[str] = Field(default=None, max_length=100, description="Collection theme")
     tags: Optional[List[str]] = Field(default_factory=list, description="Collection tags")
     metadata: Optional[dict] = Field(default_factory=dict, description="Additional metadata")
+    clip_ids: Optional[List[str]] = Field(default=None, description="Ordered initial members; duplicates are ignored")
 
 
 class CollectionUpdate(BaseSchema):
@@ -37,6 +38,19 @@ class CollectionUpdate(BaseSchema):
     status: Optional[CollectionStatus] = Field(default=None, description="Collection status")
     tags: Optional[List[str]] = Field(default=None, description="Collection tags")
     metadata: Optional[dict] = Field(default=None, description="Additional metadata")
+    clip_ids: Optional[List[str]] = Field(default=None, description="Replace ordered members; duplicates are ignored")
+
+
+class CollectionMembers(BaseSchema):
+    """POST and DELETE use a JSON body. Empty lists are successful no-ops."""
+    clip_ids: List[str]
+
+
+class CollectionStats(BaseSchema):
+    total_clips: int = 0
+    total_duration_seconds: int = 0
+    avg_score: Optional[float] = None
+    scored_clips: int = 0
 
 
 class CollectionResponse(BaseSchema):
@@ -56,6 +70,9 @@ class CollectionResponse(BaseSchema):
     
     # Statistics
     total_clips: int = Field(default=0, description="Total number of clips in collection")
+    total_duration_seconds: int = 0
+    avg_score: Optional[float] = None
+    scored_clips: int = 0
     
     # Clip IDs for frontend compatibility
     clip_ids: List[str] = Field(default_factory=list, description="List of clip IDs in this collection")

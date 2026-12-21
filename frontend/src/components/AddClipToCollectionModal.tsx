@@ -12,7 +12,7 @@ interface AddClipToCollectionModalProps {
   clips: Clip[]
   existingClipIds: string[]
   onCancel: () => void
-  onConfirm: (selectedClipIds: string[]) => void
+  onConfirm: (selectedClipIds: string[]) => Promise<void>
 }
 
 const AddClipToCollectionModal: React.FC<AddClipToCollectionModalProps> = ({
@@ -24,6 +24,7 @@ const AddClipToCollectionModal: React.FC<AddClipToCollectionModalProps> = ({
 }) => {
   const [selectedClipIds, setSelectedClipIds] = useState<string[]>([])
   const [searchText, setSearchText] = useState('')
+  const [submitting, setSubmitting] = useState(false)
 
   // 过滤出不在当前合集中的切片
   const availableClips = useMemo(() => {
@@ -79,10 +80,17 @@ const AddClipToCollectionModal: React.FC<AddClipToCollectionModalProps> = ({
     }
   }
 
-  const handleConfirm = () => {
-    onConfirm(selectedClipIds)
-    setSelectedClipIds([])
-    setSearchText('')
+  const handleConfirm = async () => {
+    setSubmitting(true)
+    try {
+      await onConfirm(selectedClipIds)
+      setSelectedClipIds([])
+      setSearchText('')
+    } catch {
+      // The caller displays the error; retain the selection for retry.
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   const handleCancel = () => {
@@ -106,6 +114,7 @@ const AddClipToCollectionModal: React.FC<AddClipToCollectionModalProps> = ({
           key="confirm" 
           type="primary" 
           onClick={handleConfirm}
+          loading={submitting}
           disabled={selectedClipIds.length === 0}
         >
           添加 {selectedClipIds.length > 0 && `(${selectedClipIds.length})`}
@@ -169,15 +178,12 @@ const AddClipToCollectionModal: React.FC<AddClipToCollectionModalProps> = ({
                         
                         <div className="clip-meta">
                           <Space size="small">
-                            <Tag color="blue">{formatDuration(clip)}</Tag>
+                            <Tag style={{ background: 'var(--ac-line-2)', color: 'var(--ac-sub)', border: '1px solid var(--ac-line)' }}>{formatDuration(clip)}</Tag>
                             <Tag 
                               style={{
-                                background: clip.final_score >= 0.9 ? '#52c41a' : 
-                                           clip.final_score >= 0.8 ? '#1890ff' : 
-                                           clip.final_score >= 0.7 ? '#faad14' : 
-                                           clip.final_score >= 0.6 ? '#ff7a45' : '#ff4d4f',
-                                color: 'white',
-                                border: 'none'
+                                background: 'var(--ac-line-2)',
+                                color: 'var(--ac-sub)',
+                                border: '1px solid var(--ac-line)'
                               }}
                             >
                               分数: {(clip.final_score * 100).toFixed(0)}

@@ -274,3 +274,23 @@ class ClipRepository(BaseRepository[Clip]):
             切片列表
         """
         return self.find_by(project_id=project_id, processing_step=step)
+
+    def delete(self, id: str, auto_commit: bool = True) -> bool:
+        return bool(self.bulk_delete([id], auto_commit=auto_commit))
+
+    def bulk_delete(self, ids: List[str], auto_commit: bool = True) -> int:
+        from .collection_repository import CollectionRepository
+        try:
+            clips = self.db.query(Clip).filter(Clip.id.in_(ids)).all()
+            CollectionRepository(self.db).remove_clips([clip.id for clip in clips])
+            for clip in clips:
+                self.db.expire(clip, ['collections'])
+                self.db.delete(clip)
+            self.db.flush()
+            if auto_commit:
+                self.db.commit()
+            return len(clips)
+        except Exception:
+            if auto_commit:
+                self.db.rollback()
+            raise

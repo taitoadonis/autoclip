@@ -8,13 +8,145 @@ from sqlalchemy.orm import Session
 from sqlalchemy import desc, asc, func
 from pathlib import Path
 from .base import BaseRepository
-from ..models.collection import Collection, CollectionStatus
+from ..models.collection import Collection, CollectionStatus, clip_collection
+from ..models.clip import Clip
 
 class CollectionRepository(BaseRepository[Collection]):
     """合集Repository类"""
     
     def __init__(self, db: Session):
         super().__init__(Collection, db)
+
+    def create(self, auto_commit: bool = True, **kwargs) -> Collection:
+        metadata = kwargs.get('collection_metadata') or {}
+        ids = kwargs.pop('clip_ids', metadata.get('clip_ids', []))
+        try:
+            ids = self.validate_clip_ids(kwargs['project_id'], ids)
+            collection = super().create(auto_commit=False, **kwargs)
+            self.replace_members(collection, ids)
+            if auto_commit:
+                self.db.commit()
+            return collection
+        except Exception:
+            if auto_commit:
+                self.db.rollback()
+            raise
+
+    def update(self, id: str, auto_commit: bool = True, **kwargs) -> Optional[Collection]:
+        try:
+            collection = self.get_for_update(id)
+            if not collection:
+                return None
+            metadata = kwargs.get('collection_metadata') or {}
+            ids = kwargs.pop('clip_ids', metadata.get('clip_ids'))
+            if ids is None:
+                ids = self.get_memberships([id])[id]
+            ids = self.validate_clip_ids(collection.project_id, ids)
+            collection = super().update(id, auto_commit=False, **kwargs)
+            self.replace_members(collection, ids)
+            if auto_commit:
+                self.db.commit()
+            return collection
+        except Exception:
+            if auto_commit:
+                self.db.rollback()
+            raise
+
+    def get_for_update(self, collection_id: str) -> Optional[Collection]:
+        # SQLite ignores FOR UPDATE; acquire its write lock before reading membership.
+        connection = self.db.connection()
+        if connection.dialect.name == 'sqlite' and not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql('BEGIN IMMEDIATE')
+        return self.db.query(Collection).filter(Collection.id == collection_id).populate_existing().with_for_update().first()
+
+    def get_memberships(self, collection_ids: List[str]) -> Dict[str, List[str]]:
+        result = {cid: [] for cid in collection_ids}
+        if collection_ids:
+            rows = self.db.execute(clip_collection.select().where(
+                clip_collection.c.collection_id.in_(collection_ids)
+            ).order_by(clip_collection.c.order_index, clip_collection.c.clip_id))
+            for row in rows:
+                result[row.collection_id].append(row.clip_id)
+        return result
+
+    def get_clip_collections(self, clip_ids: List[str]) -> Dict[str, List[str]]:
+        result = {cid: [] for cid in clip_ids}
+        if clip_ids:
+            rows = self.db.execute(clip_collection.select().where(
+                clip_collection.c.clip_id.in_(clip_ids)
+            ).order_by(clip_collection.c.collection_id))
+            for row in rows:
+                result[row.clip_id].append(row.collection_id)
+        return result
+
+    def validate_clip_ids(self, project_id: str, clip_ids: List[str]) -> List[str]:
+        if not isinstance(clip_ids, list) or any(not isinstance(cid, str) for cid in clip_ids):
+            raise ValueError('clip_ids must be a list of strings')
+        ids = list(dict.fromkeys(clip_ids))
+        if not ids:
+            return ids
+        clips = {clip.id: clip for clip in self.db.query(Clip).filter(Clip.id.in_(ids)).all()}
+        for cid in ids:
+            if cid not in clips:
+                raise ValueError(f"Clip not found: {cid}")
+            if clips[cid].project_id != project_id:
+                raise ValueError(f"Clip belongs to another project: {cid}")
+        return ids
+
+    def get_stats(self, collection_ids: List[str]) -> Dict[str, dict]:
+        result = {cid: dict(total_clips=0, total_duration_seconds=0, avg_score=None, scored_clips=0)
+                  for cid in collection_ids}
+        if collection_ids:
+            rows = self.db.query(
+                clip_collection.c.collection_id, func.count(clip_collection.c.clip_id),
+                func.sum(Clip.duration), func.avg(Clip.score), func.count(Clip.score)
+            ).select_from(clip_collection).outerjoin(Clip, Clip.id == clip_collection.c.clip_id).filter(
+                clip_collection.c.collection_id.in_(collection_ids)
+            ).group_by(clip_collection.c.collection_id).all()
+            for cid, count, duration, score, scored in rows:
+                result[cid] = dict(total_clips=count, total_duration_seconds=duration or 0,
+                                   avg_score=score, scored_clips=scored)
+        return result
+
+    def replace_members(self, collection: Collection, clip_ids: List[str], user_edit: bool = True) -> None:
+        """Flush members, compatibility mirror and derived counters without committing."""
+        ids = self.validate_clip_ids(collection.project_id, clip_ids)
+        self.db.flush()
+        self.db.execute(clip_collection.delete().where(
+            clip_collection.c.collection_id == collection.id
+        ))
+        if ids:
+            self.db.execute(clip_collection.insert(), [
+                dict(collection_id=collection.id, clip_id=cid, order_index=index)
+                for index, cid in enumerate(ids)
+            ])
+        stats = self.get_stats([collection.id])[collection.id]
+        metadata = {**(collection.collection_metadata or {}), 'clip_ids': ids}
+        if user_edit:
+            # Explicit user membership wins over every later filesystem sync, including an empty membership.
+            metadata['membership_edited'] = True
+        collection.collection_metadata = metadata
+        collection.clips_count = stats['total_clips']
+        collection.total_duration = stats['total_duration_seconds']
+        self.db.expire(collection, ['clips'])
+        self.db.flush()
+
+    def remove_clips(self, clip_ids: List[str]) -> None:
+        """Repair affected collections before deleting clips, in the caller's transaction."""
+        removed = set(clip_ids)
+        projects = self.db.query(Clip.project_id).filter(Clip.id.in_(clip_ids)).distinct()
+        collection_ids = [cid for cid, in self.db.query(Collection.id).filter(
+            Collection.project_id.in_(projects)
+        ).order_by(Collection.id).all()]
+        for cid in collection_ids:
+            collection = self.get_for_update(cid)
+            if collection is None:
+                continue
+            current = self.get_memberships([cid])[cid]
+            mirror = (collection.collection_metadata or {}).get('clip_ids', [])
+            if removed.intersection(current + mirror):
+                self.replace_members(collection, [member for member in current if member not in removed],
+                                     user_edit=False)
     
     def get_by_project(self, project_id: str) -> List[Collection]:
         """
@@ -149,6 +281,8 @@ class CollectionRepository(BaseRepository[Collection]):
         )
         
         self.db.add(collection)
+        self.db.flush()
+        self.replace_members(collection, collection_data.get('clip_ids', []))
         self.db.commit()
         return collection
     

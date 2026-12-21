@@ -20,6 +20,54 @@ class ClipService(BaseService[Clip, ClipCreate, ClipUpdate, ClipResponse]):
         repository = ClipRepository(db)
         super().__init__(repository)
         self.db = db
+
+    def delete(self, id: str) -> bool:
+        from ..core.path_utils import get_project_directory
+        from .deletion_record_service import deletion_record_transaction
+        clip = self.get(id)
+        if clip is None:
+            return False
+        metadata = clip.clip_metadata or {}
+        ids = [id] + [str(metadata[key]) for key in ['id', 'original_id', 'clip_id']
+                      if metadata.get(key) is not None]
+        # Record database/source IDs and commit under the same project deletion lock.
+        with deletion_record_transaction(self.db, get_project_directory(clip.project_id), 'clip', ids):
+            self.repository.delete(id, auto_commit=False)
+        return True
+
+    def resync_project(self, project_id: str, project_dir) -> tuple[int, int]:
+        from ..repositories.collection_repository import CollectionRepository
+        from .data_sync_service import DataSyncService
+        collections = CollectionRepository(self.db)
+        try:
+            saved = []
+            for item in sorted(collections.get_by_project(project_id), key=lambda item: item.id):
+                collection = collections.get_for_update(item.id)
+                saved.append((collection, collections.get_memberships([item.id])[item.id]))
+            old_clips = self.db.query(Clip).filter(Clip.project_id == project_id).all()
+            identities = {clip.id: (clip.title, [str((clip.clip_metadata or {})[key])
+                          for key in ['id', 'original_id', 'clip_id']
+                          if (clip.clip_metadata or {}).get(key) is not None]) for clip in old_clips}
+            deleted_count = self.repository.bulk_delete(list(identities), auto_commit=False)
+            synced_count = DataSyncService(self.db)._sync_clips_from_filesystem(project_id, project_dir, auto_commit=False)
+            new_clips = self.db.query(Clip).filter(Clip.project_id == project_id).all()
+            by_title = {clip.title: clip.id for clip in new_clips}
+            by_source = {str((clip.clip_metadata or {})[key]): clip.id for clip in new_clips
+                         for key in ['id', 'original_id', 'clip_id'] if (clip.clip_metadata or {}).get(key) is not None}
+            # Resync replaces clip rows, not user membership: remap surviving source identities in table order.
+            for collection, members in saved:
+                ids = []
+                for cid in members:
+                    title, sources = identities[cid]
+                    replacement = next((by_source[source] for source in sources if source in by_source), by_title.get(title))
+                    if replacement is not None:
+                        ids.append(replacement)
+                collections.replace_members(collection, ids, user_edit=False)
+            self.db.commit()
+            return deleted_count, synced_count
+        except Exception:
+            self.db.rollback()
+            raise
     
     def create_clip(self, clip_data: ClipCreate) -> Clip:
         """Create a new clip with business logic."""
@@ -64,6 +112,8 @@ class ClipService(BaseService[Clip, ClipCreate, ClipUpdate, ClipResponse]):
         
         # Convert to response schemas (simplified)
         clip_responses = []
+        from ..repositories.collection_repository import CollectionRepository
+        memberships = CollectionRepository(self.db).get_clip_collections([clip.id for clip in items])
         for clip in items:
             status_obj = getattr(clip, 'status', None)
             status_value = status_obj.value if hasattr(status_obj, 'value') else 'pending'
@@ -83,7 +133,7 @@ class ClipService(BaseService[Clip, ClipCreate, ClipUpdate, ClipResponse]):
                 clip_metadata=getattr(clip, 'clip_metadata', {}) or {},
                 created_at=getattr(clip, 'created_at', None) if isinstance(getattr(clip, 'created_at', None), (type(None), __import__('datetime').datetime)) else None,
                 updated_at=getattr(clip, 'updated_at', None) if isinstance(getattr(clip, 'updated_at', None), (type(None), __import__('datetime').datetime)) else None,
-                collection_ids=[]
+                collection_ids=memberships[clip.id]
             ))
         
         return ClipListResponse(

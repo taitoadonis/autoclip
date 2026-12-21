@@ -1053,19 +1053,7 @@ async def reorder_collection_clips(
         if str(collection.project_id) != project_id:
             raise HTTPException(status_code=400, detail="Collection does not belong to the specified project")
         
-        # 更新collection_metadata中的clip_ids
-        metadata = getattr(collection, 'collection_metadata', {}) or {}
-        metadata['clip_ids'] = clip_ids
-        
-        # 直接更新数据库中的collection_metadata字段
-        from sqlalchemy import update
-        from backend.models.collection import Collection
-        
-        stmt = update(Collection).where(Collection.id == collection_id).values(
-            collection_metadata=metadata
-        )
-        collection_service.db.execute(stmt)
-        collection_service.db.commit()
+        collection_service.change_members(collection_id, clip_ids, 'reorder')
         
         return {
             "message": "Collection clips reordered successfully",
@@ -1074,6 +1062,8 @@ async def reorder_collection_clips(
         
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"重新排序合集 {collection_id} 切片失败: {e}")
         raise HTTPException(status_code=500, detail=f"重新排序失败: {str(e)}")
@@ -1147,9 +1137,8 @@ async def generate_collection_video(
         if str(collection.project_id) != project_id:
             raise HTTPException(status_code=400, detail="合集不属于指定项目")
         
-        # 获取合集的切片ID列表
-        metadata = getattr(collection, 'collection_metadata', {}) or {}
-        clip_ids = metadata.get('clip_ids', [])
+        # Read the authoritative member order; keep export path behavior unchanged.
+        clip_ids = collection.clip_ids
         
         if not clip_ids:
             raise HTTPException(status_code=400, detail="合集没有包含任何切片")
