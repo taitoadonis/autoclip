@@ -180,7 +180,7 @@ class DataSyncService:
                 project_dir / "metadata" / "clips_metadata.json"
             ]
             
-            clips_data = None
+            clips_data = []
             for clips_file in clips_files:
                 logger.info(f"检查切片文件: {clips_file}")
                 if clips_file.exists():
@@ -196,17 +196,17 @@ class DataSyncService:
                 else:
                     logger.info(f"切片文件不存在: {clips_file}")
             
-            if not clips_data:
-                logger.info(f"项目 {project_id} 没有找到切片数据")
-                return 0
-            
-            # 确保clips_data是列表
+            # Validate before testing emptiness, including the unwrapped payload: null/objects are not empty lists.
             if isinstance(clips_data, dict) and "clips" in clips_data:
                 clips_data = clips_data["clips"]
-            elif not isinstance(clips_data, list):
+            if not isinstance(clips_data, list):
                 logger.warning(f"项目 {project_id} 切片数据格式不正确")
                 if not auto_commit:
                     raise ValueError('Clip import data must be a list')
+                return 0
+            if not clips_data:
+                # A valid empty list imports zero; explicit resync replaces project clips with this empty dataset.
+                logger.info(f"项目 {project_id} 没有找到切片数据")
                 return 0
             
             synced_count = 0

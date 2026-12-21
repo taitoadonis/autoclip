@@ -828,7 +828,8 @@ def test_ordinary_sync_still_skips_invalid_individual_import(db, temp_project_di
     assert db.query(Clip).filter_by(title='new valid').count() == 1
 
 
-@pytest.mark.parametrize('contents', ['{invalid JSON', '{"unexpected": "format"}'])
+@pytest.mark.parametrize('contents', ['{invalid JSON', '{"unexpected": "format"}',
+                                       'null', '{}', '{"clips": {}}', '{"clips": null}'])
 def test_resync_invalid_source_rolls_back(client, db, temp_project_dir, monkeypatch, contents):
     from backend.core import config
     monkeypatch.setattr(config, 'get_data_directory', lambda: temp_project_dir)
@@ -836,7 +837,48 @@ def test_resync_invalid_source_rolls_back(client, db, temp_project_dir, monkeypa
     source_dir.mkdir(parents=True)
     (source_dir / 'clips_metadata.json').write_text(contents)
     cid = create(client, ['a', 'b'])
+    export = temp_project_dir / 'export.mp4'
+    export.write_bytes(b'unchanged export')
+    db.get(Collection, cid).export_path = str(export)
+    db.commit()
     response = client.post('/api/v1/clips/resync-project', params={'project_id': 'p'})
     assert response.status_code == 500, response.text
     invariant(db, cid, ['a', 'b'])
     assert {clip.id for clip in db.query(Clip).filter_by(project_id='p')} == {'a', 'b', 'c', 'd'}
+    assert db.get(Clip, 'foreign') is not None
+    assert client.get(f'/api/v1/files/collections/{cid}/download').content == b'unchanged export'
+
+
+@pytest.mark.parametrize('source', [[], {'clips': []}])
+def test_resync_valid_empty_list_replaces_project_with_empty_data(client, db, temp_project_dir, monkeypatch, source):
+    from backend.core import config
+    monkeypatch.setattr(config, 'get_data_directory', lambda: temp_project_dir)
+    source_dir = temp_project_dir / 'projects' / 'p'
+    source_dir.mkdir(parents=True)
+    (source_dir / 'clips_metadata.json').write_text(json.dumps(source))
+    cid = create(client, ['b', 'a'])
+    export = temp_project_dir / 'export.mp4'
+    export.write_bytes(b'unchanged export')
+    db.get(Collection, cid).export_path = str(export)
+    db.commit()
+    response = client.post('/api/v1/clips/resync-project', params={'project_id': 'p'})
+    assert response.status_code == 200, response.text
+    assert response.json()['deleted_count'] == 4
+    assert response.json()['synced_count'] == 0
+    assert db.query(Clip).filter_by(project_id='p').count() == 0
+    assert db.get(Clip, 'foreign') is not None
+    invariant(db, cid, [])
+    assert client.get(f'/api/v1/files/collections/{cid}/download').content == b'unchanged export'
+    assert not (temp_project_dir / 'deleted_clips.json').exists()
+
+
+@pytest.mark.parametrize('source', [None, {}, {'clips': {}}, {'clips': None}, [], {'clips': []}])
+def test_ordinary_sync_invalid_structure_or_empty_list_leaves_existing_data(
+    client, db, temp_project_dir, source
+):
+    from backend.services.data_sync_service import DataSyncService
+    cid = create(client, ['a', 'b'])
+    (temp_project_dir / 'clips_metadata.json').write_text(json.dumps(source))
+    assert DataSyncService(db)._sync_clips_from_filesystem('p', temp_project_dir) == 0
+    assert {clip.id for clip in db.query(Clip).filter_by(project_id='p')} == {'a', 'b', 'c', 'd'}
+    invariant(db, cid, ['a', 'b'])
